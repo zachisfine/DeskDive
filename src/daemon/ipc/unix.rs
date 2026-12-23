@@ -19,7 +19,7 @@ pub(super) fn uid() -> u32 {
     unsafe { geteuid() }
 }
 
-pub(super) fn resolve_endpoint(preferred: PathBuf) -> PathBuf {
+pub(crate) fn resolve_endpoint(preferred: PathBuf) -> PathBuf {
     let bytes = preferred.as_os_str().as_encoded_bytes();
     if bytes.len() <= MAX_SOCKET_PATH_BYTES {
         return preferred;
@@ -42,6 +42,24 @@ pub(super) fn resolve_endpoint(preferred: PathBuf) -> PathBuf {
     PathBuf::from(format!("/tmp/deskdive-{uid}-{hash:016x}/daemon.sock"))
 }
 
+pub(super) fn check_endpoint(endpoint: &Path) -> io::Result<()> {
+    let socket = endpoint.symlink_metadata()?;
+    let directory = endpoint
+        .parent()
+        .ok_or(io::ErrorKind::InvalidInput)?
+        .symlink_metadata()?;
+    if !directory.is_dir()
+        || directory.uid() != uid()
+        || directory.mode() & 0o777 != 0o700
+        || !socket.file_type().is_socket()
+        || socket.uid() != uid()
+        || socket.mode() & 0o777 != 0o600
+    {
+        return Err(io::ErrorKind::PermissionDenied.into());
+    }
+    Ok(())
+}
+
 pub(super) async fn connect(endpoint: &Path) -> io::Result<UnixStream> {
     let stream = UnixStream::connect(endpoint).await?;
     if stream.peer_cred()?.uid() != uid() {
@@ -50,7 +68,7 @@ pub(super) async fn connect(endpoint: &Path) -> io::Result<UnixStream> {
     Ok(stream)
 }
 
-pub(super) struct Listener {
+pub(crate) struct Listener {
     socket: UnixListener,
     endpoint: PathBuf,
     identity: (u64, u64),
@@ -58,7 +76,7 @@ pub(super) struct Listener {
 }
 
 impl Listener {
-    pub(super) fn bind(endpoint: PathBuf, instance: &InstanceMetadata) -> io::Result<Self> {
+    pub(crate) fn bind(endpoint: PathBuf, instance: &InstanceMetadata) -> io::Result<Self> {
         let dir = endpoint
             .parent()
             .filter(|p| !p.as_os_str().is_empty())
@@ -120,7 +138,7 @@ impl Listener {
         Ok(listener)
     }
 
-    pub(super) async fn accept(&mut self) -> io::Result<UnixStream> {
+    pub(crate) async fn accept(&mut self) -> io::Result<UnixStream> {
         loop {
             let (stream, _) = self.socket.accept().await?;
             if stream.peer_cred().is_ok_and(|peer| peer.uid() == uid()) {

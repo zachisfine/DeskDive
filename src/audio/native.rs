@@ -126,13 +126,19 @@ impl AudioBackend for CpalAudio {
         self.enqueue(Some(key), pcm)
     }
 
+    fn playback_precision(&self) -> PlaybackPrecision {
+        // CoreAudio and WASAPI share the keyed source counter advanced by
+        // the device render callback, independently of enqueue and drain time.
+        PlaybackPrecision::Confirmed
+    }
+
     fn playback_position(&self) -> Option<PlaybackPosition> {
         let output = self.output.lock().unwrap();
         let (key, samples) = output.cursor.as_ref()?;
         Some(PlaybackPosition {
             key: *key,
             samples: samples.load(Ordering::Acquire),
-            precision: PlaybackPrecision::Confirmed,
+            precision: self.playback_precision(),
         })
     }
 
@@ -494,6 +500,8 @@ mod tests {
         let tap = AudioTap::new();
         let frames = tap.subscribe(4);
         let audio = CpalAudio::with_tap(Some(tap.clone()));
+        assert_eq!(audio.playback_precision(), PlaybackPrecision::Confirmed);
+        assert!(audio.playback_position().is_none());
         let key = PlaybackKey {
             epoch: EpochId(1),
             output_id: OutputId(7),

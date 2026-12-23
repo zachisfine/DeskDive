@@ -732,7 +732,8 @@ impl Catalog {
         let endpoint = resolve_endpoint(provider, engine, protocol)?;
         let disclosure = classify_disclosure(engine, &endpoint)?;
         let credential = resolve_credential(provider, engine, protocol, &endpoint)?;
-        let capabilities = capabilities_for(engine, protocol);
+        let mut capabilities = capabilities_for(engine, protocol);
+        capabilities.structured_tools &= provider.tools != Some(false);
         let tariff = resolve_tariff(engine, model.as_deref(), disclosure);
         let timeout_secs = provider.timeout_secs.unwrap_or(60);
         let vision_max_edge = provider.vision_max_edge;

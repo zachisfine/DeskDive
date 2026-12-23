@@ -372,6 +372,14 @@ impl Plane {
     pub fn mapped(&self) -> bool {
         !self.dirty
     }
+
+    pub fn frame_ready(&self) -> bool {
+        self.mapped()
+            && self
+                .surface
+                .as_ref()
+                .is_some_and(|s| s.ready.load(Ordering::Relaxed))
+    }
 }
 
 fn damage_surface(wl: &WlSurface, rect: IntRect, pixels: Rect, logical: Rect) {
@@ -762,6 +770,7 @@ fn resize_waits_for_its_own_configure_before_upload() -> ResultOf<()> {
         assert!(plane.prepare(&shell, Some(usable), &mut pointer));
         plane.show(&shell, true)?;
         assert!(plane.mapped());
+        assert!(!plane.frame_ready());
         assert!(!plane.layout_pending());
         assert!(plane.previous.is_none());
         assert!(plane.prepare(&shell, Some(usable), &mut pointer));
@@ -804,7 +813,9 @@ fn resize_waits_for_its_own_configure_before_upload() -> ResultOf<()> {
         .unwrap()
         .ready
         .store(true, Ordering::Relaxed);
+    assert!(plane.frame_ready());
     plane.dirty = true;
+    assert!(!plane.frame_ready());
     plane.input = None;
     plane.show(&shell, true)?;
     assert!(!plane.mapped());

@@ -9,19 +9,25 @@ use std::{
 };
 
 use windows_sys::Win32::{
-    Foundation::{CloseHandle, HANDLE, HWND, LPARAM},
-    Graphics::Dwm::{DWMWA_CLOAKED, DwmGetWindowAttribute},
+    Foundation::{CloseHandle, FILETIME, HWND, LPARAM, POINT, RECT},
+    Graphics::Dwm::{DWMWA_CLOAKED, DWMWA_EXTENDED_FRAME_BOUNDS, DwmGetWindowAttribute},
+    System::Threading::{
+        GetProcessTimes, OpenProcess, PROCESS_QUERY_LIMITED_INFORMATION, QueryFullProcessImageNameW,
+    },
     UI::WindowsAndMessaging::{
-        EnumWindows, GetForegroundWindow, GetPropW, GetWindowTextLengthW, GetWindowTextW,
-        GetWindowThreadProcessId, IsIconic, IsWindow, IsWindowVisible, SW_RESTORE,
-        SetForegroundWindow, ShowWindowAsync,
+        EnumWindows, GA_ROOT, GetAncestor, GetForegroundWindow, GetPropW, GetWindowRect,
+        GetWindowTextLengthW, GetWindowTextW, GetWindowThreadProcessId, IsIconic, IsWindow,
+        IsWindowVisible, SW_RESTORE, SetForegroundWindow, ShowWindowAsync, WindowFromPoint,
     },
 };
 
-use super::{DesktopError, PILL_PROPERTY, win32_plan, window_class};
-use crate::desktop::focus::{FocusCandidate, executable_basename};
+use super::{DesktopError, PILL_PROPERTY, PhysicalPixels, rect, win32_plan, window_class};
+use crate::desktop::{
+    AppCoverage, CheckResult, Rect, SurfaceEvidence, TargetBinding, WindowGeometry, WindowIdentity,
+    focus::{FocusCandidate, executable_basename},
+    viewport::ResolvedPoint,
+};
 
-const PROCESS_QUERY_LIMITED_INFORMATION: u32 = 0x1000;
 const FOREGROUND_SETTLE_TIMEOUT: Duration = Duration::from_millis(150);
 const FOREGROUND_SETTLE_POLL: Duration = Duration::from_millis(10);
 
@@ -46,14 +52,13 @@ fn is_window_cloaked(hwnd: HWND) -> bool {
     hr == 0 && cloaked != 0
 }
 
-fn window_process_name(hwnd: HWND) -> Option<String> {
-    let mut pid: u32 = 0;
-    unsafe {
-        GetWindowThreadProcessId(hwnd, &mut pid);
-    }
-    if pid == 0 {
-        return None;
-    }
+fn process_id(hwnd: HWND) -> Option<u32> {
+    let mut pid = 0;
+    let thread = unsafe { GetWindowThreadProcessId(hwnd, &mut pid) };
+    (thread != 0 && pid != 0).then_some(pid)
+}
+
+fn process_name(pid: u32) -> Option<String> {
     let handle = unsafe { OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, pid) };
     if handle.is_null() {
         return None;
@@ -67,8 +72,188 @@ fn window_process_name(hwnd: HWND) -> Option<String> {
     if ok == 0 || len == 0 {
         return None;
     }
-    let full_path = String::from_utf16_lossy(&buffer[..len as usize]);
+    let full_path = String::from_utf16(&buffer[..len as usize]).ok()?;
     executable_basename(&full_path)
+}
+
+fn process_start(pid: u32) -> Option<String> {
+    unsafe {
+        let process = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, pid);
+        if process.is_null() {
+            return None;
+        }
+        let mut start = FILETIME::default();
+        let ok = GetProcessTimes(
+            process,
+            &mut start,
+            &mut FILETIME::default(),
+            &mut FILETIME::default(),
+            &mut FILETIME::default(),
+        );
+        CloseHandle(process);
+        (ok != 0).then(|| {
+            ((u64::from(start.dwHighDateTime) << 32) | u64::from(start.dwLowDateTime)).to_string()
+        })
+    }
+}
+
+pub(super) fn hit((x, y): (i32, i32)) -> Option<WindowIdentity> {
+    let child = unsafe { WindowFromPoint(POINT { x, y }) };
+    identity(unsafe { GetAncestor(child, GA_ROOT) })
+}
+
+pub(crate) fn excluded_class(hwnd: HWND, apps: &[String]) -> bool {
+    !apps.is_empty()
+        && window_class(hwnd)
+            .is_some_and(|class| crate::desktop::semantic::app_excluded(apps, || Some(class)))
+}
+
+fn identity(hwnd: HWND) -> Option<WindowIdentity> {
+    let pid = process_id(hwnd)?;
+    Some(WindowIdentity {
+        id: format!("{hwnd:p}"),
+        app: process_name(pid),
+        process_id: Some(pid),
+        lifetime: process_start(pid),
+    })
+}
+
+pub(crate) fn foreground_identity() -> Option<(HWND, WindowIdentity)> {
+    let hwnd = unsafe { GetForegroundWindow() };
+    Some((hwnd, identity(hwnd)?))
+}
+
+pub(super) fn window_title(hwnd: HWND) -> String {
+    let len = unsafe { GetWindowTextLengthW(hwnd) };
+    let mut buf = vec![0; len as usize + 1];
+    let written = unsafe { GetWindowTextW(hwnd, buf.as_mut_ptr(), buf.len() as i32) };
+    String::from_utf16_lossy(&buf[..written as usize])
+}
+
+pub(super) fn outer_bounds(hwnd: HWND) -> Option<Rect> {
+    let mut raw = RECT::default();
+    (unsafe { GetWindowRect(hwnd, &mut raw) } != 0
+        && raw.left <= raw.right
+        && raw.top <= raw.bottom)
+        .then(|| rect(raw))
+}
+
+fn visible_frame(hwnd: HWND) -> Option<Rect> {
+    let mut raw = RECT::default();
+    let hr = unsafe {
+        DwmGetWindowAttribute(
+            hwnd,
+            DWMWA_EXTENDED_FRAME_BOUNDS as u32,
+            (&raw mut raw).cast(),
+            size_of::<RECT>() as u32,
+        )
+    };
+    (hr == 0 && raw.left < raw.right && raw.top < raw.bottom).then(|| rect(raw))
+}
+
+pub(super) fn visible_frame_bounds(id: &str) -> Option<Rect> {
+    visible_frame(parse_hwnd_id(id)? as HWND)
+}
+
+pub(super) fn app_coverage(source: Rect, apps: &[String]) -> AppCoverage {
+    if apps.is_empty() {
+        return AppCoverage::Covered;
+    }
+    let Ok(_pixels) = PhysicalPixels::enter() else {
+        return AppCoverage::Uncertain;
+    };
+    struct Probe<'a> {
+        source: Rect,
+        apps: &'a [String],
+        result: AppCoverage,
+    }
+
+    unsafe extern "system" fn collect(hwnd: HWND, data: LPARAM) -> i32 {
+        // EnumWindows is synchronous. Do not use the title-filtered focus list
+        // here: even a nameless tool window can contribute captured pixels.
+        let probe = unsafe { &mut *(data as *mut Probe<'_>) };
+        if unsafe { IsWindowVisible(hwnd) == 0 || IsIconic(hwnd) != 0 } || is_window_cloaked(hwnd) {
+            return 1;
+        }
+        let coverage =
+            win32_plan::window_coverage(probe.source, outer_bounds(hwnd), probe.apps, || {
+                if excluded_class(hwnd, probe.apps) {
+                    return window_class(hwnd);
+                }
+                process_id(hwnd).and_then(process_name)
+            });
+        if coverage != AppCoverage::Covered {
+            probe.result = coverage;
+        }
+        i32::from(coverage != AppCoverage::Excluded)
+    }
+
+    let mut probe = Probe {
+        source,
+        apps,
+        result: AppCoverage::Covered,
+    };
+    let complete = unsafe { EnumWindows(Some(collect), (&raw mut probe) as LPARAM) };
+    if complete == 0 && probe.result != AppCoverage::Excluded {
+        return AppCoverage::Uncertain;
+    }
+    probe.result
+}
+
+/// Only sample the pinned foreground, its geometry and the intended hit.
+/// No title, editable-control, UIA or current-cursor queries at the edge.
+pub(super) fn preflight(target: &TargetBinding) -> CheckResult {
+    let Ok(_pixels) = PhysicalPixels::enter() else {
+        return CheckResult::Unavailable;
+    };
+    let Some((hwnd, foreground)) = foreground_identity() else {
+        return CheckResult::Unavailable;
+    };
+    let original = &target.evidence;
+    // WindowInfo supplies an HWND and app. Compare a PID only if the
+    // observation actually pinned one, as a semantic sample can.
+    let scoped = |mut live: WindowIdentity, pin: &Option<WindowIdentity>| {
+        if pin.as_ref().is_none_or(|w| w.process_id.is_none()) {
+            live.process_id = None;
+        }
+        if pin.as_ref().is_none_or(|w| w.lifetime.is_none()) {
+            live.lifetime = None;
+        }
+        live
+    };
+    let geometry = outer_bounds(hwnd).map(|outer_bounds| WindowGeometry {
+        outer_bounds,
+        visible_frame_bounds: visible_frame(hwnd),
+    });
+    let sampled = target.anchor.map(|anchor| ResolvedPoint {
+        anchor,
+        region: None,
+    });
+    let hit = target.anchor.and_then(|(x, y)| {
+        let child = unsafe { WindowFromPoint(POINT { x, y }) };
+        let root = unsafe { GetAncestor(child, GA_ROOT) };
+        let live = if root == hwnd {
+            foreground.clone()
+        } else {
+            identity(root)?
+        };
+        Some(scoped(live, &original.hit))
+    });
+    if unsafe { GetForegroundWindow() } != hwnd {
+        return CheckResult::Changed;
+    }
+    let live = SurfaceEvidence {
+        foreground: Some(scoped(foreground, &original.foreground)),
+        geometry,
+        hit,
+        ..*original
+    };
+    target.check(
+        crate::surface::SurfaceKind::Native,
+        None,
+        &live,
+        sampled.as_ref(),
+    )
 }
 
 fn enumerate_visible_windows() -> Result<Vec<FocusCandidate>, DesktopError> {
@@ -80,17 +265,11 @@ fn enumerate_visible_windows() -> Result<Vec<FocusCandidate>, DesktopError> {
             if !GetPropW(hwnd, PILL_PROPERTY).is_null() {
                 return 1;
             }
-            let len = GetWindowTextLengthW(hwnd);
-            if len <= 0 {
+            let title = window_title(hwnd);
+            if title.is_empty() {
                 return 1;
             }
-            let mut title_buf = vec![0u16; len as usize + 1];
-            let written = GetWindowTextW(hwnd, title_buf.as_mut_ptr(), title_buf.len() as i32);
-            if written <= 0 {
-                return 1;
-            }
-            let title = String::from_utf16_lossy(&title_buf[..written as usize]);
-            let app = window_process_name(hwnd);
+            let app = process_id(hwnd).and_then(process_name);
             let class = window_class(hwnd);
             let out = &mut *(data as *mut Vec<FocusCandidate>);
             out.push(FocusCandidate {
@@ -145,12 +324,12 @@ fn activate_hwnd(raw: usize, id: &str, cancelled: &AtomicBool) -> Result<bool, D
     if unsafe { GetForegroundWindow() } == hwnd {
         return Ok(true);
     }
-    // An accepted request can settle asynchronously. Sample the actual HWND
-    // even when another window has the same title.
+    // Restore or an independent shell activation can still settle after a
+    // rejected request. Never retry activation or accept a title match.
     let accepted = unsafe { SetForegroundWindow(hwnd) } != 0;
     let deadline = Instant::now() + FOREGROUND_SETTLE_TIMEOUT;
     let mut foreground = unsafe { GetForegroundWindow() };
-    while accepted && foreground != hwnd && Instant::now() < deadline {
+    while foreground != hwnd && Instant::now() < deadline {
         if cancelled.load(Ordering::Acquire) {
             return Err(DesktopError::Cancelled);
         }
@@ -194,17 +373,6 @@ pub(super) async fn focus_window_by_id(id: &str) -> Result<bool, DesktopError> {
         .map_err(|error| DesktopError::Backend(error.to_string()))?
 }
 
-#[link(name = "kernel32")]
-unsafe extern "system" {
-    fn OpenProcess(desired_access: u32, inherit_handle: i32, process_id: u32) -> HANDLE;
-    fn QueryFullProcessImageNameW(
-        process: HANDLE,
-        flags: u32,
-        exe_name: *mut u16,
-        size: *mut u32,
-    ) -> i32;
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -222,6 +390,7 @@ mod tests {
     fn windows_enumeration_produces_process_and_class_names_for_own_window() {
         use std::ptr::{null, null_mut};
         use windows_sys::{
+            Win32::Foundation::HANDLE,
             Win32::UI::WindowsAndMessaging::{
                 CreateWindowExW, DestroyWindow, SetPropW, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW,
                 WS_POPUP, WS_VISIBLE,
@@ -248,7 +417,7 @@ mod tests {
                     w!("STATIC"),
                     wide.as_ptr(),
                     WS_POPUP | WS_VISIBLE,
-                    -32_000,
+                    if title.is_empty() { -31_000 } else { -32_000 },
                     -32_000,
                     1,
                     1,
@@ -267,9 +436,10 @@ mod tests {
         };
 
         let pid = std::process::id();
-        let own_title = format!("DeskDiveFocusEnumTest-{pid}");
+        let own_title = format!("* DeskDiveFocusEnumTest-{pid}");
         let pill_title = format!("DeskDiveFocusPillTest-{pid}");
         let own = create_window(&own_title);
+        let untitled = create_window("");
         let second = create_window(&own_title);
         let pill = create_window(&pill_title);
         unsafe {
@@ -310,6 +480,11 @@ mod tests {
             found.app
         );
         assert_eq!(found.class.as_deref(), Some("Static"));
+        assert!(window_title(untitled.0).is_empty());
+        assert_eq!(
+            app_coverage(outer_bounds(untitled.0).unwrap(), &[expected_exe]),
+            AppCoverage::Excluded
+        );
 
         let pill_id = format!("{:p}", pill.0);
         assert!(

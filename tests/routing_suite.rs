@@ -161,6 +161,7 @@ async fn serve(listener: &TcpListener, role: &str, key: &str, reply: &str) -> Va
     } else if role == "responses" {
         assert_eq!(body["model"], "fixture");
         assert_eq!(body["input"][0]["content"][0]["text"], "ping");
+        assert_eq!(body["store"], false);
         assert!(body.get("reasoning").is_none());
     } else {
         assert_eq!(body["session_id"], "test");
@@ -1170,6 +1171,88 @@ async fn cancellation_preempts_buffered_audio_and_expired_deadlines_prevent_io()
 }
 
 #[tokio::test]
+async fn routed_responses_requires_store_false_declaration_before_upload() {
+    use deskdive::config::{AppConfig, EnvFileStore};
+    use deskdive::models::routing::build_models_for_app;
+
+    let dir = tempfile::tempdir().unwrap();
+    let credentials = EnvFileStore::new(dir.path().join("env"));
+    for declared in [None, Some(false), Some(true)] {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let declaration = declared.map_or_else(String::new, |value| {
+            format!("supports_store_false = {value}")
+        });
+        let app = AppConfig::from_toml_str(&format!(
+            r#"
+            version = 1
+            [routing]
+            brain = "eye"
+            [providers.eye]
+            kind = "openai-responses"
+            model = "fixture"
+            endpoint = "http://{}/v1"
+            {declaration}
+            "#,
+            listener.local_addr().unwrap()
+        ))
+        .unwrap();
+        assert_eq!(app.providers["eye"].supports_store_false, declared);
+        let app = AppConfig::from_toml_str(&toml::to_string(&app).unwrap()).unwrap();
+        assert_eq!(app.providers["eye"].supports_store_false, declared);
+        let brain = build_models_for_app(&app, &credentials).unwrap().brain;
+        let input = stream::iter([
+            BrainInput::Observation {
+                observation: screen(1),
+                scene_revision: 1,
+            },
+            BrainInput::Text("ping".into()),
+        ])
+        .boxed();
+        let events = brain.open(ctx(), input).try_collect::<Vec<_>>();
+
+        if declared != Some(true) {
+            // A connection would allow an upload before the privacy contract
+            // is verified. Check the listener even after the stream settles.
+            tokio::select! {
+                biased;
+                accepted = listener.accept() => panic!("connected without store:false support: {accepted:?}"),
+                result = events => assert!(matches!(result, Err(ModelError::Config(ref reason)) if reason.contains("store:false")), "{result:?}"),
+            }
+            assert!(
+                tokio::time::timeout(Duration::from_millis(50), listener.accept())
+                    .await
+                    .is_err()
+            );
+            continue;
+        }
+
+        let peer = async {
+            let (socket, header, bytes) = read_request(&listener, "responses").await;
+            assert!(!header.contains("authorization:"));
+            let body: Value = serde_json::from_slice(&bytes).unwrap();
+            assert_eq!(body["model"], "fixture");
+            assert_eq!(body["store"], false);
+            assert!(body.get("previous_response_id").is_none());
+            assert!(body.get("conversation").is_none());
+            let content = &body["input"].as_array().unwrap().last().unwrap()["content"];
+            assert_eq!(content[0]["text"], "ping");
+            assert_eq!(image_size(&content[1]["image_url"]), (8, 4));
+            respond(
+                socket,
+                "text/event-stream",
+                "data: {\"type\":\"response.completed\"}\n\n",
+            )
+            .await;
+        };
+        let (_, result) =
+            tokio::time::timeout(Duration::from_secs(6), async { tokio::join!(peer, events) })
+                .await
+                .unwrap();
+        assert!(result.unwrap().contains(&BrainEvent::Finished));
+    }
+}
+
+#[tokio::test]
 async fn routed_http_brains_send_the_selected_metadata_and_bounded_jpeg() {
     use deskdive::config::{AppConfig, EnvFileStore};
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -1270,6 +1353,9 @@ async fn reloading_toml_switches_cloud_and_local_adapters_behind_identical_brain
         "ollama",
     ] {
         source.push_str(&format!("\n[profiles.{adapter}]\nadapter='{adapter}'\nmodel='fixture'\nendpoint='{endpoint}'\napi_key_env='CARGO_PKG_NAME'\n"));
+        if adapter == "openai-responses" {
+            source.push_str("supports_store_false = true\n");
+        }
     }
     for (adapter, path, response) in [
         (
@@ -1313,10 +1399,14 @@ async fn reloading_toml_switches_cloud_and_local_adapters_behind_identical_brain
             ctx(),
             stream::iter([BrainInput::Text("ping".into())]).boxed(),
         );
-        let (_, output) = tokio::join!(
-            serve(&listener, path, "deskdive", response),
-            request.try_collect::<Vec<_>>(),
-        );
+        let (_, output) = tokio::time::timeout(Duration::from_secs(6), async {
+            tokio::join!(
+                serve(&listener, path, "deskdive", response),
+                request.try_collect::<Vec<_>>(),
+            )
+        })
+        .await
+        .unwrap_or_else(|_| panic!("{adapter} did not complete its loopback request"));
         assert_eq!(
             output.unwrap(),
             [BrainEvent::TextDelta("same".into()), BrainEvent::Finished]
@@ -1938,7 +2028,24 @@ async fn app_config_vision_tool_guards_and_no_midstream_text_replay() {
     .expect("req2");
     let feedback = |body: &[u8], id: &str| -> Value {
         let request: Value = serde_json::from_slice(body).unwrap();
-        let message = request["messages"].as_array().unwrap().last().unwrap();
+        let messages = request["messages"].as_array().unwrap();
+        // Corrections preserve the tool-result order and append the one live
+        // screenshot at the tail instead of moving it into committed history.
+        let tail = messages.last().unwrap();
+        assert_eq!(tail["role"], "user");
+        let image = tail["content"].as_array().unwrap().last().unwrap();
+        assert_eq!(image["type"], "image_url");
+        assert_eq!(image["image_url"]["detail"], "low");
+        assert_eq!(
+            messages
+                .iter()
+                .filter_map(|m| m["content"].as_array())
+                .flatten()
+                .filter(|part| part["type"] == "image_url")
+                .count(),
+            1
+        );
+        let message = &messages[messages.len() - 2];
         assert_eq!(message["role"], "tool");
         assert_eq!(message["tool_call_id"], id);
         serde_json::from_str(message["content"].as_str().unwrap()).unwrap()
@@ -3097,6 +3204,7 @@ fn fixed_endpoint_defaults_match_catalog_and_pricing() {
         cache: None,
         timeout_secs: None,
         vision_max_edge: None,
+        ..Default::default()
     };
     assert!(
         deskdive::models::routing::build_models(&deskdive::models::RoutingConfig {

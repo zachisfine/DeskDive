@@ -235,7 +235,17 @@ impl UplinkAdaptor for ProcessAdaptor {
                 .stdout(Stdio::piped())
                 .stderr(Stdio::null())
                 .kill_on_drop(true)
-                .spawn()?;
+                .spawn()
+                .inspect_err(|error| {
+                    if self.config.kind == UplinkKind::Acp {
+                        tracing::warn!(
+                            stage = "spawn",
+                            kind = ?error.kind(),
+                            os_error = error.raw_os_error(),
+                            "acp_launch_failed"
+                        );
+                    }
+                })?;
             let job_ref = JobRef(uuid::Uuid::new_v4());
             let (tx, controls) = mpsc::channel(16);
             *active = Some((job_ref, tx));

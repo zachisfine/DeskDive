@@ -23,3 +23,23 @@ pub use uplink::{
     UplinkCapabilities, UplinkEvent,
 };
 pub use watch::{WatchState, WatchStatus};
+
+/// Short-lived IPC v2 extension. Reject a stale daemon nonce before routing
+/// to ExternalHost. Registration is independent of the request connection.
+#[derive(Clone, Debug, PartialEq, serde::Serialize, serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ExternalIpcRequest {
+    pub nonce: uuid::Uuid,
+    pub request: crate::host::ExternalRequest,
+}
+
+impl ExternalIpcRequest {
+    pub fn validate(&self, instance: &InstanceMetadata) -> Result<(), crate::host::HostError> {
+        if instance.protocol_version != IPC_PROTOCOL_VERSION || self.nonce != instance.nonce {
+            return Err(crate::host::HostError::ProtocolMismatch(
+                "daemon instance changed".into(),
+            ));
+        }
+        self.request.validate_selectors()
+    }
+}

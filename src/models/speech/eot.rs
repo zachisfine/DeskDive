@@ -34,10 +34,14 @@ struct WithEot {
 }
 
 impl Speech for WithEot {
+    fn voice_gate_hint(&self, hint: super::VoiceGateHint) -> bool {
+        self.speech.voice_gate_hint(hint)
+    }
+
     fn open(&self, ctx: Ctx, pcm: Input<Pcm>) -> Output<SpeechEvent> {
         let _ = POLICY.try_with(|slot| {
             if let Some(policy) = slot.borrow_mut().as_mut()
-                && (policy.local_only.is_none() || self.sidecar.loopback)
+                && (!policy.local_only || self.sidecar.loopback)
             {
                 policy.eot = Some(self.sidecar.clone());
             }

@@ -555,6 +555,34 @@ msg_keys! {
     BrainUnavailable,
     DoctorCheckRemoteDesktop,
     DoctorDetailDeviceTypes,
+    // v0.5.0 Frame Tap, external status, companion gate, local policy (22)
+    FrameTapLiveBadge,
+    FrameTapSharing,
+    FrameTapRevoked,
+    ExternalWorking,
+    ExternalHeld,
+    ExternalReleasePending,
+    ConfirmationUnavailable,
+    HudAutoHidden,
+    CompanionConnected,
+    CompanionDisconnected,
+    SpeechGateOpen,
+    SpeechGateClosed,
+    SpeechGateStale,
+    PolicyAppNotAllowed,
+    PolicyUrlHostNotAllowed,
+    PolicyActionNotAllowed,
+    PolicyIdentityUnavailable,
+    PolicyProtectedEntry,
+    PolicyEntryEvidenceRequired,
+    PolicyExternalDenied,
+    PolicyEvaluatorUnavailable,
+    PolicyExpired,
+    PolicyReviewActionRestricted,
+    PolicyReviewEvaluatorRequested,
+    LogClientOverrideNotice,
+    StatusPausedError,
+    StatusPausedErrorShort,
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -615,9 +643,9 @@ mod tests {
     }
 
     #[test]
-    fn all_419_keys_have_clean_translations_and_ascii_fallbacks() {
+    fn all_446_keys_have_clean_translations_and_ascii_fallbacks() {
         assert_eq!(Locale::ALL.len(), 8);
-        assert_eq!(MsgKey::ALL.len(), 419);
+        assert_eq!(MsgKey::ALL.len(), 446);
         for &key in MsgKey::ALL {
             let expected_slots = slots(I18nCatalog::new(Locale::En).text(key));
             for locale in Locale::ALL {

@@ -1,5 +1,5 @@
 //! Quartz places screens in points. The model, frame and HUD use backing pixels.
-use super::objc::{Id, Pool, class, msg};
+use super::objc::{Pool, class, msg};
 use super::*;
 use core_graphics::image::CGImage;
 use core_graphics::{
@@ -10,7 +10,7 @@ use core_graphics::{
     window,
 };
 use foreign_types::ForeignType;
-use std::ffi::{CStr, c_char, c_void};
+use std::ffi::{CStr, c_char};
 use std::ptr::NonNull;
 
 #[derive(Clone, Copy)]
@@ -367,105 +367,302 @@ fn compose(
     Ok(frame)
 }
 
-type Ref = *const c_void;
 unsafe extern "C" {
-    fn CFDictionaryGetValue(dict: Ref, key: Ref) -> Id;
-    fn CGRectMakeWithDictionaryRepresentation(value: Ref, rect: *mut CGRect) -> bool;
+    fn CGRectMakeWithDictionaryRepresentation(value: CFRef, rect: *mut CGRect) -> bool;
 }
 
-// NSWorkspace can keep reporting the first application on a capture worker
-// without a running AppKit event loop. Query the current focus synchronously.
-fn focused_pid() -> Option<i32> {
-    unsafe extern "C" {
-        fn AXUIElementGetPid(element: CFRef, pid: *mut i32) -> i32;
-    }
-    unsafe {
-        if AXIsProcessTrusted() == 0 {
-            return None;
-        }
-        let system = AXUIElementCreateSystemWide();
-        if system.is_null() {
-            return None;
-        }
-        let system = OwnedCF(system);
-        AXUIElementSetMessagingTimeout(system.0, 0.15);
-        let (status, value) = system.copy_attribute(c"AXFocusedApplication").ok()?;
-        let app = protected::ax_focused_application(status, value).ok()?;
-        if CFGetTypeID(app.0) != AXUIElementGetTypeID() {
-            return None;
-        }
-        let mut pid = 0;
-        (AXUIElementGetPid(app.0, &mut pid) == 0 && pid > 0).then_some(pid)
-    }
-}
-
-pub(super) fn active_window(screens: &[Screen]) -> Option<WindowInfo> {
-    let _pool = Pool::new();
-    let pid = focused_pid().unwrap_or_else(|| unsafe {
-        let workspace = msg!(class(c"NSWorkspace"), c"sharedWorkspace", Id);
-        let front = msg!(workspace, c"frontmostApplication", Id);
-        msg!(front, c"processIdentifier", i32)
-    });
+// NSRunningApplication and its NSString are autoreleased. Copy the identifier
+// while the calling thread's pool is still alive. Never substitute an owner name.
+pub(super) fn bundle_id(pid: i32) -> Option<String> {
     if pid <= 0 {
         return None;
     }
+    unsafe {
+        let app = msg!(class(c"NSRunningApplication"), c"runningApplicationWithProcessIdentifier:", objc::Id, i32 => pid);
+        if app.is_null() || msg!(app, c"processIdentifier", i32) != pid {
+            return None;
+        }
+        let bundle = msg!(app, c"bundleIdentifier", objc::Id);
+        let text = msg!(bundle, c"UTF8String", *const c_char);
+        if text.is_null() {
+            return None;
+        }
+        let id = CStr::from_ptr(text).to_str().ok()?;
+        (!id.trim().is_empty()).then(|| id.to_owned())
+    }
+}
+
+fn window_rect(dict: CFRef) -> Option<CGRect> {
+    unsafe {
+        let value = CFDictionaryGetValue(dict, window::kCGWindowBounds.cast());
+        let mut rect = CGRect::default();
+        (!value.is_null()
+            && CGRectMakeWithDictionaryRepresentation(value, &mut rect)
+            && rect.origin.x.is_finite()
+            && rect.origin.y.is_finite()
+            && rect.size.width.is_finite()
+            && rect.size.height.is_finite()
+            && !rect.is_empty())
+        .then_some(rect)
+    }
+}
+
+pub(super) fn pixel_bounds(screens: &[Screen], rect: CGRect) -> Option<Rect> {
+    let screen = screens.iter().find(|s| s.points.is_intersects(&rect))?;
+    let (x, y) = screen.to_pixels(rect.origin);
+    Some(Rect {
+        x,
+        y,
+        width: (rect.size.width * screen.scale).round() as u32,
+        height: (rect.size.height * screen.scale).round() as u32,
+    })
+}
+
+fn window_coverage(
+    apps: &[String],
+    intersects: Option<bool>,
+    identify: impl FnOnce() -> Option<String>,
+) -> AppCoverage {
+    if apps.is_empty() || intersects == Some(false) {
+        return AppCoverage::Covered;
+    }
+    if intersects.is_none() {
+        return AppCoverage::Uncertain;
+    }
+    match identify() {
+        Some(id) if !id.trim().is_empty() => {
+            if semantic::app_excluded(apps, || Some(id)) {
+                AppCoverage::Excluded
+            } else {
+                AppCoverage::Covered
+            }
+        }
+        _ => AppCoverage::Uncertain,
+    }
+}
+
+pub(super) fn app_coverage(source: Rect, apps: &[String]) -> AppCoverage {
+    if apps.is_empty() {
+        return AppCoverage::Covered;
+    }
+    let _pool = Pool::new();
+    let Ok(displays) = screens() else {
+        return AppCoverage::Uncertain;
+    };
+    let virtual_bounds = CoordinateMapper::new(displays.iter().map(Screen::info).collect())
+        .and_then(|m| m.bounds(None));
+    if !ScreenCaptureAccess.preflight()
+        || !(displays.iter().any(|s| s.pixels == source) || virtual_bounds.ok() == Some(source))
+    {
+        return AppCoverage::Uncertain;
+    }
+    // Include untitled, floating and desktop windows. Test the whole display
+    // in Quartz points, matching capture_displays' backing-pixel selection.
+    let Some(list) = window::copy_window_info(window::kCGWindowListOptionOnScreenOnly, 0) else {
+        return AppCoverage::Uncertain;
+    };
+    if list.is_empty() {
+        return AppCoverage::Uncertain;
+    }
+    let mut coverage = AppCoverage::Covered;
+    for dict in &list {
+        let intersects = window_rect(*dict).map(|rect| {
+            displays
+                .iter()
+                .any(|s| source.contains(s.pixels.x, s.pixels.y) && s.points.is_intersects(&rect))
+        });
+        match window_coverage(apps, intersects, || unsafe {
+            let owner = CFDictionaryGetValue(*dict, window::kCGWindowOwnerPID.cast());
+            bundle_id(msg!(owner, c"intValue", i32))
+        }) {
+            AppCoverage::Excluded => return AppCoverage::Excluded,
+            AppCoverage::Uncertain => coverage = AppCoverage::Uncertain,
+            AppCoverage::Covered => {}
+        }
+    }
+    coverage
+}
+
+// Ordinary capture samples Quartz ordering only. NSWorkspace may be stale on a
+// capture worker, and AXFocusedApplication can hang even with a messaging timeout.
+// AX focus checks run on the independent entry worker. Recording separately polls
+// Secure Event Input and AXSecureTextField in protected::is_protected_input_active.
+pub(super) fn active_window(
+    screens: &[Screen],
+    apps: &[String],
+) -> Option<(WindowInfo, WindowIdentity)> {
+    front_window(screens, apps, None, true)
+}
+
+// Quartz returns front-to-back dictionaries. For an effect edge, every window
+// above the foreground that covers the actual anchor is a potential occluder.
+pub(super) fn front_window(
+    screens: &[Screen],
+    apps: &[String],
+    anchor: Option<CGPoint>,
+    capture: bool,
+) -> Option<(WindowInfo, WindowIdentity)> {
+    let _pool = Pool::new();
     let list = window::copy_window_info(
         window::kCGWindowListOptionOnScreenOnly | window::kCGWindowListExcludeDesktopElements,
         0,
     )?;
-    // Quartz returns front-to-back dictionaries. CFNumber and CFString are
-    // toll-free bridged to NSNumber and NSString and borrowed from the list.
     for dict in &list {
         unsafe {
             let value = |key| CFDictionaryGetValue(*dict, key);
-            if msg!(value(window::kCGWindowOwnerPID.cast()), c"intValue", i32) != pid
-                || msg!(value(window::kCGWindowLayer.cast()), c"intValue", i32) != 0
-            {
+            let layer = value(window::kCGWindowLayer.cast());
+            if layer.is_null() {
+                return None;
+            }
+            if msg!(layer, c"intValue", i32) != 0 {
+                if let Some(p) = anchor
+                    && window_rect(*dict)?.contains(&p)
+                {
+                    // Only the canvas is permanently mouse-transparent. A
+                    // visible Pill or panel can still intercept the press.
+                    let id = msg!(
+                        value(window::kCGWindowNumber.cast()),
+                        c"unsignedIntValue",
+                        u32
+                    );
+                    let pid = msg!(value(window::kCGWindowOwnerPID.cast()), c"intValue", i32);
+                    if id == 0
+                        || pid as u32 != std::process::id()
+                        || HUD.lock().ok()?.snapshot()?.0[0] != id
+                    {
+                        return None;
+                    }
+                }
                 continue;
             }
-            let string = |key| {
-                let text = msg!(value(key), c"UTF8String", *const c_char);
-                (!text.is_null()).then(|| CStr::from_ptr(text).to_string_lossy().into_owned())
-            };
+            let pid = msg!(value(window::kCGWindowOwnerPID.cast()), c"intValue", i32);
             let id = msg!(
                 value(window::kCGWindowNumber.cast()),
                 c"unsignedIntValue",
                 u32
             );
-            let value = value(window::kCGWindowBounds.cast());
-            let mut rect = CGRect::default();
-            let bounds =
-                if !value.is_null() && CGRectMakeWithDictionaryRepresentation(value, &mut rect) {
-                    screens
-                        .iter()
-                        .find(|s| s.points.is_intersects(&rect))
-                        .map(|s| {
-                            let (x, y) = s.to_pixels(rect.origin);
-                            Rect {
-                                x,
-                                y,
-                                width: (rect.size.width * s.scale).round() as u32,
-                                height: (rect.size.height * s.scale).round() as u32,
-                            }
-                        })
-                } else {
-                    None
-                };
-            return Some(WindowInfo {
-                editable: None, // Quartz window metadata does not identify the focused control.
+            if pid <= 0 || id == 0 {
+                return None;
+            }
+            let rect = window_rect(*dict)?;
+            if !capture {
+                let workspace = msg!(class(c"NSWorkspace"), c"sharedWorkspace", objc::Id);
+                let front = msg!(workspace, c"frontmostApplication", objc::Id);
+                if msg!(front, c"processIdentifier", i32) != pid
+                    || anchor.is_some_and(|p| !rect.contains(&p))
+                {
+                    return None;
+                }
+            }
+            let string = |key| {
+                let text = msg!(value(key), c"UTF8String", *const c_char);
+                (!text.is_null()).then(|| CStr::from_ptr(text).to_string_lossy().into_owned())
+            };
+            let app = if apps.is_empty() {
+                string(window::kCGWindowOwnerName.cast())
+            } else {
+                Some(bundle_id(pid)?)
+            };
+            if semantic::app_excluded(apps, || app.as_deref()) {
+                return None;
+            }
+            let info = WindowInfo {
+                editable: None,
                 id: id.to_string(),
-                title: string(window::kCGWindowName.cast()).unwrap_or_default(),
-                app: string(window::kCGWindowOwnerName.cast()),
-                bounds,
-            });
+                title: if capture {
+                    string(window::kCGWindowName.cast()).unwrap_or_default()
+                } else {
+                    String::new()
+                },
+                app,
+                bounds: pixel_bounds(screens, rect),
+            };
+            let identity = WindowIdentity {
+                process_id: Some(pid as u32),
+                ..WindowIdentity::from(&info)
+            };
+            return Some((info, identity));
         }
     }
     None
 }
 
+pub(super) fn preflight(driver: &MacDesktop, target: &TargetBinding) -> CheckResult {
+    let Ok(displays) = screens() else {
+        return CheckResult::Unavailable;
+    };
+    let Some(pin) = driver
+        .core
+        .metadata()
+        .into_iter()
+        .find(|m| m.observation_id == target.observation.observation_id.get())
+    else {
+        return CheckResult::Unavailable;
+    };
+    if !displays.iter().map(Screen::info).eq(pin.monitors) {
+        return CheckResult::Changed;
+    }
+    let point = match target.anchor {
+        Some((x, y)) => {
+            let Some(display) = displays.iter().find(|s| s.pixels.contains(x, y)) else {
+                return CheckResult::Changed;
+            };
+            Some(display.to_point(x, y))
+        }
+        None => None,
+    };
+    let Some((window, identity)) = front_window(&displays, driver.exclusions(), point, false)
+    else {
+        return CheckResult::Unavailable;
+    };
+    let binding = driver.binding();
+    let live = SurfaceEvidence {
+        binding: binding.reference,
+        topology_revision: target.evidence.topology_revision,
+        layout_revision: target.evidence.layout_revision,
+        source_revision: driver.source_revision(pin.observation_id),
+        foreground: Some(identity.clone()),
+        geometry: window.bounds.map(|outer_bounds| WindowGeometry {
+            outer_bounds,
+            visible_frame_bounds: None,
+        }),
+        hit: point.map(|_| identity),
+    };
+    let sampled = target.anchor.map(|anchor| viewport::ResolvedPoint {
+        anchor,
+        region: None,
+    });
+    target.check(binding.kind, None, &live, sampled.as_ref())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn coverage_uses_native_ids_for_every_intersecting_window() {
+        use AppCoverage::*;
+        let apps = ["com.example.Private".to_string()];
+        let no_probe = || panic!("unnecessary bundle ID lookup");
+        assert_eq!(window_coverage(&[], None, no_probe), Covered);
+        assert_eq!(window_coverage(&apps, Some(false), no_probe), Covered);
+        assert_eq!(window_coverage(&apps, None, no_probe), Uncertain);
+        for id in [None, Some(" "), Some("")] {
+            assert_eq!(
+                window_coverage(&apps, Some(true), || id.map(str::to_owned)),
+                Uncertain
+            );
+        }
+        for (id, expected) in [
+            ("com.example.private", Excluded),
+            ("com.example.Private2", Covered),
+        ] {
+            assert_eq!(
+                window_coverage(&apps, Some(true), || Some(id.into())),
+                expected
+            );
+        }
+    }
 
     #[test]
     #[ignore = "requires Accessibility and open Finder and TextEdit windows, changes focus"]
@@ -484,7 +681,7 @@ mod tests {
             let deadline = std::time::Instant::now() + std::time::Duration::from_secs(3);
             let app = loop {
                 std::thread::sleep(std::time::Duration::from_millis(100));
-                if let Some(app) = active_window(&displays).and_then(|w| w.app)
+                if let Some(app) = active_window(&displays, &[]).and_then(|(w, _)| w.app)
                     && previous.as_ref() != Some(&app)
                 {
                     break app;

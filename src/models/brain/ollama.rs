@@ -89,3 +89,17 @@ pub(super) fn assistant(reply: &Reply) -> Result<Value, ModelError> {
 pub(in crate::models) fn usage(record: &Value) -> Value {
     json!({"input_tokens":record["prompt_eval_count"],"output_tokens":record["eval_count"]})
 }
+
+#[tokio::test]
+async fn replay_keeps_thinking_and_attaches_images_only_to_the_tail() {
+    let body = crate::models::exchange::bounded::tests::two_frames(
+        "ollama",
+        &[json!({"message":{"content":"ok","thinking":"reason"},"done":true})],
+    )
+    .await;
+    assert_eq!(body["keep_alive"], "5m");
+    let messages = &body["messages"];
+    assert!(messages[0].get("images").is_none());
+    assert_eq!(messages[1]["thinking"], "reason");
+    assert_eq!(messages[2]["images"].as_array().unwrap().len(), 1);
+}

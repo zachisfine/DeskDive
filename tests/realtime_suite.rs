@@ -1,4 +1,8 @@
-//! Public role bindings exercised against real loopback WebSocket peers.
+//! Public role bindings exercised against real loopback WebSocket and HTTP peers.
+#[path = "models_motor_fixtures.rs"]
+pub mod fixture;
+#[path = "control_support.rs"]
+pub mod support;
 use std::{
     sync::{
         Arc,
@@ -10,13 +14,17 @@ use std::{
 use base64::{Engine, engine::general_purpose::STANDARD};
 use deskdive::{
     config::{AppConfig, EnvFileStore},
-    control::{ExecutionMode, PointingCue, ResultMsg},
-    desktop::{NormPoint, Observation, Rect},
+    control::{
+        ExecutionEpoch, ExecutionMode, PointingCue, ProposalOrigin, RefusalCode, ResultMsg, StepRef,
+    },
+    desktop::{NormPoint, Observation, ObservationRef, Rect},
     frame::FrameDelivery,
     models::{
-        Brain, BrainEvent, BrainInput, Catalog, Ctx, ModelBundle, ModelError, MotorGoal, RoutePlan,
-        SessionMeter, SpeechEvent, Target, routing,
+        Brain, BrainEvent, BrainInput, Catalog, ConnectionId, Ctx, ExchangeRef, FrameRecipient,
+        FrameView, ModelBundle, ModelError, MotorGoal, PendingVisualContinuation, ResponseBinding,
+        RoutePlan, SessionMeter, SpeechEvent, Target, brain::history::EpochId, routing,
     },
+    surface::frame::FrameSequence,
 };
 use futures::{
     SinkExt, StreamExt, TryStreamExt,
@@ -654,6 +662,196 @@ fn observation() -> Observation {
     }
 }
 
+#[test]
+fn post_action_continuation_requires_the_current_clean_inference_receipt() {
+    let now = Instant::now();
+    let exchange = ExchangeRef {
+        connection_id: ConnectionId(11),
+        prompt_epoch: EpochId(2),
+        stream_turn: 3,
+        exchange_id: 7,
+    };
+    let origin = ProposalOrigin {
+        session_id: "visual-barrier".into(),
+        epoch: ExecutionEpoch(4),
+        generation_id: 12,
+        turn_id: 5,
+    };
+    let binding = ResponseBinding {
+        exchange,
+        origin: origin.clone(),
+    };
+    let step = StepRef {
+        origin,
+        proposal_id: 8,
+        step_index: 0,
+    };
+    let source = |id: u64| ObservationRef {
+        surface_id: 1,
+        observation_id: id.try_into().unwrap(),
+    };
+    let frame = |sequence| FrameSequence {
+        stream_generation: exchange.connection_id.0,
+        sequence,
+    };
+    let pending = PendingVisualContinuation::new(
+        step.clone(),
+        exchange,
+        source(20),
+        6,
+        now,
+        now + Duration::from_secs(10),
+    );
+    let baseline = deskdive::models::FrameDelivery {
+        recipient: FrameRecipient::Inference(exchange),
+        frame: frame(1),
+        source: source(19),
+        view: FrameView::Clean,
+        acknowledged_baseline: None,
+    };
+    let post_action = deskdive::models::FrameDelivery {
+        frame: frame(2),
+        source: source(20),
+        ..baseline
+    };
+    let ready = |delivery, base| pending.ready(now, &binding, 6, frame(2), delivery, base);
+    assert_eq!(ready(None, Some(baseline)), Ok(false));
+    assert_eq!(ready(Some(baseline), Some(baseline)), Ok(false));
+    assert_eq!(ready(Some(post_action), None), Ok(true));
+    for unrelated in [
+        deskdive::models::FrameDelivery {
+            recipient: FrameRecipient::FrameTap(deskdive::host::ClientId(uuid::Uuid::nil())),
+            ..post_action
+        },
+        deskdive::models::FrameDelivery {
+            view: FrameView::Decorated,
+            ..post_action
+        },
+        deskdive::models::FrameDelivery {
+            recipient: FrameRecipient::Inference(ExchangeRef {
+                stream_turn: 2,
+                ..exchange
+            }),
+            ..post_action
+        },
+        deskdive::models::FrameDelivery {
+            source: source(19),
+            ..post_action
+        },
+        deskdive::models::FrameDelivery {
+            frame: frame(3),
+            ..post_action
+        },
+    ] {
+        assert_eq!(
+            ready(Some(unrelated), Some(baseline)),
+            Ok(false),
+            "{unrelated:?}"
+        );
+    }
+
+    let unchanged = deskdive::models::FrameDelivery {
+        acknowledged_baseline: Some(baseline.frame),
+        ..post_action
+    };
+    assert_eq!(ready(Some(unchanged), None), Ok(false));
+    assert_eq!(ready(Some(unchanged), Some(baseline)), Ok(true));
+    for invalid in [
+        deskdive::models::FrameDelivery {
+            view: FrameView::Decorated,
+            ..baseline
+        },
+        deskdive::models::FrameDelivery {
+            source: ObservationRef {
+                surface_id: 2,
+                ..baseline.source
+            },
+            ..baseline
+        },
+        deskdive::models::FrameDelivery {
+            acknowledged_baseline: Some(frame(0)),
+            ..baseline
+        },
+        deskdive::models::FrameDelivery {
+            recipient: FrameRecipient::FrameTap(deskdive::host::ClientId(uuid::Uuid::nil())),
+            ..baseline
+        },
+    ] {
+        assert_eq!(ready(Some(unchanged), Some(invalid)), Ok(false));
+    }
+    assert_eq!(pending.deadline, now + Duration::from_secs(1));
+    assert_eq!(
+        pending.ready(
+            pending.deadline - Duration::from_millis(1),
+            &binding,
+            6,
+            frame(2),
+            None,
+            Some(baseline)
+        ),
+        Ok(false)
+    );
+    assert_eq!(
+        pending.ready(
+            pending.deadline,
+            &binding,
+            6,
+            frame(2),
+            Some(post_action),
+            None
+        ),
+        Err(RefusalCode::FrameDeliveryTimeout)
+    );
+    let shorter = PendingVisualContinuation::new(
+        step,
+        exchange,
+        source(20),
+        6,
+        now,
+        now + Duration::from_millis(250),
+    );
+    assert_eq!(shorter.deadline, now + Duration::from_millis(250));
+    assert_eq!(
+        pending.ready(now, &binding, 7, frame(2), Some(post_action), None),
+        Err(RefusalCode::FrameDeliveryUnavailable)
+    );
+
+    // Reusing the socket cannot make an acknowledgement from the old Turn eligible.
+    let successor = ResponseBinding {
+        exchange: ExchangeRef {
+            stream_turn: 4,
+            ..exchange
+        },
+        origin: ProposalOrigin {
+            generation_id: 13,
+            turn_id: 6,
+            ..binding.origin.clone()
+        },
+    };
+    for wrong in [
+        ResponseBinding {
+            exchange,
+            origin: successor.origin.clone(),
+        },
+        ResponseBinding {
+            exchange: successor.exchange,
+            origin: binding.origin.clone(),
+        },
+        successor.clone(),
+    ] {
+        assert_eq!(
+            pending.ready(now, &wrong, 6, frame(2), Some(post_action), None),
+            Err(RefusalCode::FrameDeliveryUnavailable)
+        );
+    }
+    let mut active = Some(binding.clone());
+    let mut waiting = Some(pending);
+    assert!(!successor.retire(&mut active, &mut waiting));
+    assert!(active.is_some() && waiting.is_some());
+    assert!(binding.retire(&mut active, &mut waiting));
+    assert!(active.is_none() && waiting.is_none());
+}
+
 #[tokio::test]
 async fn pointing_sends_two_real_items_and_never_aliases_a_mark_as_clean() {
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -725,8 +923,10 @@ async fn pointing_sends_two_real_items_and_never_aliases_a_mark_as_clean() {
         epoch,
         delivery: FrameDelivery::Sent(id),
     };
+    // Standalone Brain streams expose legacy ACKs only for clean evidence.
+    // The marked upload must not emit a Sent receipt before the clear.
     assert_eq!(client.next().await, sent(20));
-    assert_eq!(client.next().await, sent(20));
+    assert!(client.events.try_recv().is_err());
 
     // Advance past the normal image interval but stay below the heartbeat.
     tokio::task::yield_now().await;
@@ -737,7 +937,11 @@ async fn pointing_sends_two_real_items_and_never_aliases_a_mark_as_clean() {
 
     point(epoch, 4, held);
     assert_eq!(read(&mut ws).await, marked);
-    assert_eq!(client.next().await, sent(20));
+    assert!(
+        timeout(Duration::from_millis(50), client.events.next())
+            .await
+            .is_err()
+    );
     next_interval().await;
     let mut newer = source.clone();
     newer.observation_id = 21;
@@ -800,12 +1004,10 @@ fn cancellation_discards_a_blocked_pointing_encode_and_queued_release() {
         };
         cue(Some(NormPoint { x: 0.5, y: 0.5 }));
         assert_ne!(read(&mut ws).await, clean);
-        assert_eq!(
-            client.next().await,
-            BrainEvent::FrameDelivery {
-                epoch,
-                delivery: FrameDelivery::Sent(19),
-            }
+        assert!(
+            timeout(Duration::from_millis(50), client.events.next())
+                .await
+                .is_err()
         );
         // Keep the next movement blocked until the server cancels.
         let (release, gate) = std::sync::mpsc::channel();
@@ -938,6 +1140,195 @@ async fn image_is_a_conversation_item_without_pcm_and_microphone_keeps_its_rate_
 }
 
 #[tokio::test]
+async fn local_interruption_is_delivered_before_the_upstream_cancel_write() {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let bundle = models(
+        &listener,
+        "vllm-omni",
+        "openai-realtime",
+        "/v1",
+        "model='vision'",
+        r#"brain="peer""#,
+        &SessionMeter::new(None),
+    );
+    let (_input, rx) = unbounded();
+    // Poll the real adapter directly. Between output polls its producer is
+    // suspended, so no server-side socket-buffer timing assumption is needed.
+    let mut events = bundle
+        .brain
+        .open(context(ExecutionMode::Standard), rx.boxed());
+    let (mut ws, event) = tokio::join!(
+        async {
+            let mut ws = accept(&listener, "/v1/realtime?model=vision", None).await;
+            configure(&mut ws).await;
+            ws
+        },
+        events.next()
+    );
+    assert!(matches!(event, Some(Ok(BrainEvent::EpochStarted { .. }))));
+    send(
+        &mut ws,
+        json!({"type":"response.created","response":{"id":"old"}}),
+    )
+    .await;
+    send(
+        &mut ws,
+        json!({"type":"response.output_text.delta","response_id":"old","delta":"working"}),
+    )
+    .await;
+    assert_eq!(
+        timeout(WAIT, events.next())
+            .await
+            .unwrap()
+            .unwrap()
+            .unwrap(),
+        BrainEvent::TextDelta("working".into())
+    );
+    send(&mut ws, json!({"type":"input_audio_buffer.speech_started"})).await;
+    assert_eq!(
+        timeout(WAIT, events.next())
+            .await
+            .unwrap()
+            .unwrap()
+            .unwrap(),
+        BrainEvent::Interrupted
+    );
+    assert!(
+        timeout(Duration::from_millis(100), ws.next())
+            .await
+            .is_err(),
+        "upstream cancel was written before local notification"
+    );
+
+    let peer = async {
+        assert_eq!(
+            read(&mut ws).await,
+            json!({"type":"response.cancel","response_id":"old"})
+        );
+        send(
+            &mut ws,
+            json!({"type":"response.done","response":{"id":"old","status":"cancelled"}}),
+        )
+        .await;
+        send(
+            &mut ws,
+            json!({"type":"response.created","response":{"id":"new"}}),
+        )
+        .await;
+        send(
+            &mut ws,
+            json!({"type":"response.output_text.delta","response_id":"new","delta":"redirected"}),
+        )
+        .await;
+    };
+    let (event, ()) = tokio::join!(timeout(WAIT, events.next()), peer);
+    assert_eq!(
+        event.unwrap().unwrap().unwrap(),
+        BrainEvent::TextDelta("redirected".into())
+    );
+}
+
+#[tokio::test]
+async fn fresh_stop_after_barge_in_terminates_before_a_replacement_frame() {
+    stop_after_barge_in(false).await;
+}
+
+#[tokio::test]
+async fn fresh_stop_after_barge_in_survives_a_bare_inspect_without_vision() {
+    stop_after_barge_in(true).await;
+}
+
+async fn stop_after_barge_in(inspect: bool) {
+    use deskdive::control::{SessionState, start_control};
+
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let bundle = models(
+        &listener,
+        "vllm-omni",
+        "openai-realtime",
+        "/v1",
+        "model='vision'",
+        r#"brain="peer""#,
+        &SessionMeter::new(None),
+    );
+    let io = Arc::new(support::Harness::default());
+    let owner = start_control(support::config(), io.clone(), io.clone(), None, bundle)
+        .await
+        .unwrap();
+    owner.command("describe the screen".into()).await.unwrap();
+    let mut ws = accept(&listener, "/v1/realtime?model=vision", None).await;
+    if inspect {
+        send(&mut ws, json!({"type":"session.created"})).await;
+        assert_eq!(read(&mut ws).await["type"], "session.update");
+        send(
+            &mut ws,
+            json!({"type":"session.updated","session":{"capabilities":{"vision":false}}}),
+        )
+        .await;
+    } else {
+        configure(&mut ws).await;
+    }
+    while read(&mut ws).await["type"] != "response.create" {}
+    let opening = owner.status().await.unwrap();
+    for event in [
+        json!({"type":"response.created","response":{"id":"old"}}),
+        json!({"type":"response.output_text.delta","response_id":"old","delta":"working"}),
+        json!({"type":"input_audio_buffer.speech_started"}),
+    ] {
+        send(&mut ws, event).await;
+    }
+    while read(&mut ws).await["type"] != "response.cancel" {}
+    let current = owner.status().await.unwrap();
+    assert!(current.generation_id > opening.generation_id);
+    assert_eq!(current.observation_id, None);
+    send(
+        &mut ws,
+        json!({"type":"response.done","response":{"id":"old","status":"cancelled"}}),
+    )
+    .await;
+    let call = |id: &str, name: &str| {
+        [
+            json!({"type":"response.created","response":{"id":id}}),
+            json!({"type":"response.done","response":{"id":id,"status":"completed","output":[
+                {"type":"function_call","name":name,"call_id":name,"arguments":"{}"}
+            ]}}),
+        ]
+    };
+    if inspect {
+        // A fresh tool that cannot rebind still needs a refusal to retire its ID.
+        send(
+            &mut ws,
+            json!({"type":"response.created","response":{"id":"early"}}),
+        )
+        .await;
+        send(&mut ws, json!({"type":"response.done","response":{"id":"early","status":"completed","output":[
+            {"type":"function_call","name":"text","call_id":"early","arguments":r#"{"text":"too soon"}"#}
+        ]}})).await;
+        let refused = read(&mut ws).await;
+        assert_eq!(refused["item"]["call_id"], "early");
+        assert!(refused["item"]["output"].as_str().unwrap().contains("nack"));
+        assert_eq!(read(&mut ws).await["type"], "response.create");
+        for event in call("look", "inspect") {
+            send(&mut ws, event).await;
+        }
+        assert_eq!(read(&mut ws).await["item"]["call_id"], "inspect");
+        assert_eq!(read(&mut ws).await["type"], "response.create");
+        assert!(owner.status().await.unwrap().observation_id.is_some());
+    }
+    for event in call("new", "stop") {
+        send(&mut ws, event).await;
+    }
+    timeout(WAIT, async {
+        while owner.status().await.unwrap().state != SessionState::Terminated {
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .expect("fresh Stop was discarded");
+    assert!(io.applied.lock().unwrap().is_empty());
+}
+
+#[tokio::test]
 async fn interrupted_response_is_cancelled_once_and_late_payloads_cannot_run_tools() {
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let (mut client, mut ws) = Client::standard(&listener).await;
@@ -963,7 +1354,9 @@ async fn interrupted_response_is_cancelled_once_and_late_payloads_cannot_run_too
     assert_eq!(read(&mut ws).await["type"], "response.create");
     let cancelled = json!({"type":"response.done","response":{"id":"old","status":"cancelled","usage":{"input_tokens":4}}});
     for packet in [
+        json!({"type":"response.created","response":{"id":"old"}}),
         json!({"type":"response.created","response":{"id":"fresh"}}),
+        json!({"type":"response.created","response":{"id":"old"}}),
         json!({"type":"response.output_audio.delta","response_id":"old","delta":"not valid base64"}),
         json!({"type":"response.function_call_arguments.done","response_id":"old","name":"inspect","call_id":"stale","arguments":"{"}),
         cancelled.clone(),
@@ -1033,6 +1426,103 @@ async fn standard_tool_batch_waits_for_success_returns_every_result_and_retries_
 }
 
 #[tokio::test]
+async fn standard_click_continuation_waits_for_new_or_unchanged_post_action_frame() {
+    use deskdive::{
+        control::{Action, Evidence, Update},
+        models::Verdict,
+    };
+
+    for changed in [true, false] {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let (mut client, mut ws) = Client::standard(&listener).await;
+        let before = observation();
+        let offer = |observation| BrainInput::Observation {
+            observation,
+            scene_revision: 4,
+        };
+        client.input.unbounded_send(offer(before.clone())).unwrap();
+        let image = read(&mut ws).await;
+        let BrainEvent::FrameDelivery {
+            epoch,
+            delivery: FrameDelivery::Sent(19),
+        } = client.next().await
+        else {
+            panic!("expected a delivered baseline");
+        };
+        send(&mut ws, json!({"type":"response.done","response":{"id":"click-request","status":"completed","output":[
+            {"type":"function_call","call_id":"click-once","name":"click","arguments":r#"{"target":{"point":{"x":0.3,"y":0.4}},"count":1}"#}
+        ]}})).await;
+        let BrainEvent::Update {
+            envelope,
+            update: Update::Ready(Action::Click { count: 1, .. }),
+        } = client.next().await
+        else {
+            panic!("expected one click");
+        };
+        assert_eq!(envelope.observation_id, Some(19));
+        client
+            .input
+            .unbounded_send(BrainInput::ToolResult {
+                command_id: envelope.command_id,
+                result: ResultMsg::Verified(Evidence {
+                    observation_id: 20,
+                    verdict: Verdict::Confirmed {
+                        reason: "applied".into(),
+                    },
+                    elapsed: Duration::ZERO,
+                }),
+            })
+            .unwrap();
+        assert_eq!(read(&mut ws).await["item"]["call_id"], "click-once");
+
+        // An older capture and real microphone traffic can arrive while the
+        // repaint is pending. Neither releases response.create.
+        client.input.unbounded_send(offer(before.clone())).unwrap();
+        client
+            .input
+            .unbounded_send(BrainInput::Audio(vec![2; 32]))
+            .unwrap();
+        assert_eq!(read(&mut ws).await["type"], "input_audio_buffer.append");
+        assert!(timeout(Duration::from_millis(80), ws.next()).await.is_err());
+        assert!(client.events.try_recv().is_err());
+        let mut after = before;
+        after.observation_id = 20;
+        after.captured_at = Instant::now();
+        if changed {
+            after.frame = Arc::new(image::RgbaImage::from_pixel(32, 24, image::Rgba([255; 4])));
+        }
+        client.input.unbounded_send(offer(after)).unwrap();
+        let delivery = if changed {
+            let next = read(&mut ws).await;
+            assert_eq!(next["item"]["content"][0]["type"], "input_image");
+            assert_ne!(next, image);
+            FrameDelivery::Sent(20)
+        } else {
+            FrameDelivery::Unchanged {
+                observation_id: 20,
+                last_sent_observation_id: 19,
+            }
+        };
+        assert_eq!(
+            client.next().await,
+            BrainEvent::FrameDelivery { epoch, delivery }
+        );
+        assert_eq!(read(&mut ws).await["type"], "response.create");
+        send(
+            &mut ws,
+            json!({"type":"response.done","response":{"id":"after-click","status":"completed"}}),
+        )
+        .await;
+        assert_eq!(client.next().await, BrainEvent::Finished);
+        assert_eq!(
+            client.brain.usage().images_sent,
+            if changed { 2 } else { 1 }
+        );
+        assert_eq!(client.brain.usage().retries, 0);
+    }
+}
+
+#[tokio::test]
 async fn realtime_peer_close_is_clean_only_after_turn_completion() {
     for completed in [false, true] {
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -1057,6 +1547,252 @@ async fn realtime_peer_close_is_clean_only_after_turn_completion() {
                 Some(Err(ModelError::Transport(message))) if message == "WebSocket closed before turn completed"));
         }
         assert!(timeout(WAIT, client.events.next()).await.unwrap().is_none());
+    }
+}
+
+#[tokio::test]
+async fn aggregate_interrupted_http_array_does_not_retry_a_rejected_call() {
+    let ctx = context(ExecutionMode::Guide);
+    let rejected = json!({
+        "type":"update",
+        "envelope":{"session_id":ctx.session_id,"generation_id":ctx.generation_id,
+            "seq":1,"command_id":"retired","scene_revision":0},
+        "update":{"ready":{"text":"obsolete"}}
+    });
+    let (endpoint, server) = fixture::http(vec![json!([{"type":"interrupted"}, rejected])]).await;
+    let profile = fixture::profile("aggregate", Some(endpoint));
+    let brain = deskdive::models::aggregate::build(&profile, Some("fixture"))
+        .unwrap()
+        .brain;
+    let input = stream::iter([BrainInput::Text("go".into())]).boxed();
+    let events = brain.open(ctx, input).try_collect::<Vec<_>>().await;
+    server.await.unwrap();
+    assert_eq!(brain.usage().retries, 0);
+    assert_eq!(events.unwrap(), [BrainEvent::Interrupted]);
+}
+
+#[tokio::test]
+async fn aggregate_installs_and_retires_a_snapshot_only_after_matching_ack_and_grant() {
+    use deskdive::{
+        config::EpochSnapshot,
+        models::{
+            LifecycleCapabilities, ProfileConfig, aggregate,
+            brain::{EpochRotation, history::EpochRotationReason},
+        },
+    };
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let bundle = aggregate::build_with_lifecycle(
+        &ProfileConfig {
+            adapter: "aggregate".into(),
+            endpoint: Some(format!("ws://{}", listener.local_addr().unwrap())),
+            ..Default::default()
+        },
+        Some("fixture"),
+        LifecycleCapabilities {
+            install_snapshot: true,
+            drain: true,
+            frame_delivery: true,
+            pointing: true,
+        },
+    )
+    .unwrap();
+    assert!(bundle.brain.check_memory_reload().is_ok());
+    assert!(bundle.brain.supports_pointing());
+    let mut client = Client::open(bundle, context(ExecutionMode::Standard));
+    client
+        .input
+        .unbounded_send(BrainInput::Text("initial".into()))
+        .unwrap();
+    let mut ws =
+        tokio_tungstenite::accept_async(timeout(WAIT, listener.accept()).await.unwrap().unwrap().0)
+            .await
+            .unwrap();
+    let install = read(&mut ws).await;
+    let initial = &install["input"];
+    assert_eq!(initial["type"], "install_snapshot");
+    assert_eq!(initial["epoch"]["prompt_epoch"], "1");
+    assert_eq!(initial["context_revision"], "0");
+    assert!(timeout(Duration::from_millis(80), ws.next()).await.is_err());
+    assert!(client.events.try_recv().is_err());
+    let installed = |snapshot: &Value| json!({"type":"installed","epoch":snapshot["epoch"],"context_revision":snapshot["context_revision"]});
+    send(&mut ws, installed(initial)).await;
+    let BrainEvent::EpochStarted {
+        connection_id,
+        prompt_epoch,
+    } = client.next().await
+    else {
+        panic!("expected an acknowledged initial epoch");
+    };
+    assert_eq!(read(&mut ws).await["input"]["text"], "initial");
+    let rotation = EpochRotation {
+        connection_id,
+        prompt_epoch,
+        reason: EpochRotationReason::ModeChanged,
+    };
+    client
+        .input
+        .unbounded_send(BrainInput::FlushEpoch {
+            rotation,
+            replacement: Arc::new(EpochSnapshot {
+                execution_mode: ExecutionMode::Guide,
+                anchors: Default::default(),
+                summary: "retained commit".into(),
+                memory: None,
+            }),
+        })
+        .unwrap();
+    let drain = read(&mut ws).await;
+    assert_eq!(
+        drain["input"],
+        json!({"type":"drain","epoch":initial["epoch"]})
+    );
+    assert!(
+        timeout(Duration::from_millis(80), client.events.next())
+            .await
+            .is_err()
+    );
+    assert!(timeout(Duration::from_millis(80), ws.next()).await.is_err());
+    send(&mut ws, json!({"type":"finished"})).await;
+    assert_eq!(client.next().await, BrainEvent::Finished);
+    send(&mut ws, json!({"type":"drained","epoch":initial["epoch"]})).await;
+    assert_eq!(client.next().await, BrainEvent::BarrierReady(rotation));
+    let mut stale = rotation;
+    stale.prompt_epoch.0 += 1;
+    client
+        .input
+        .unbounded_send(BrainInput::RotateEpoch(stale))
+        .unwrap();
+    assert!(timeout(Duration::from_millis(80), ws.next()).await.is_err());
+    client
+        .input
+        .unbounded_send(BrainInput::RotateEpoch(rotation))
+        .unwrap();
+    let replacement = read(&mut ws).await;
+    let snapshot = &replacement["input"];
+    assert_eq!(snapshot["type"], "install_snapshot");
+    assert_eq!(
+        snapshot["epoch"]["connection_id"],
+        initial["epoch"]["connection_id"]
+    );
+    assert_eq!(snapshot["epoch"]["prompt_epoch"], "2");
+    assert_eq!(snapshot["execution_mode"], "guide");
+    assert_eq!(
+        snapshot["reference_prefix"],
+        r#"Session history: "retained commit""#
+    );
+    assert!(
+        replacement["tools"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .all(|tool| tool["name"] != "click")
+    );
+    assert!(
+        timeout(Duration::from_millis(80), client.events.next())
+            .await
+            .is_err()
+    );
+    assert_eq!(client.brain.usage().rotations, 0);
+    send(&mut ws, installed(snapshot)).await;
+    assert_eq!(
+        client.next().await,
+        BrainEvent::EpochStarted {
+            connection_id,
+            prompt_epoch: EpochId(prompt_epoch.0 + 1)
+        }
+    );
+    assert_eq!(client.brain.usage().rotations, 1);
+    client
+        .input
+        .unbounded_send(BrainInput::RotateEpoch(rotation))
+        .unwrap();
+    client
+        .input
+        .unbounded_send(BrainInput::Text("next".into()))
+        .unwrap();
+    assert_eq!(read(&mut ws).await["input"]["text"], "next");
+    assert!(timeout(Duration::from_millis(80), ws.next()).await.is_err());
+    assert_eq!(client.brain.usage().rotations, 1);
+    client.input.close_channel();
+    assert_eq!(read(&mut ws).await["input"]["type"], "end");
+    send(&mut ws, json!({"type":"end"})).await;
+    assert!(timeout(WAIT, client.events.next()).await.unwrap().is_none());
+}
+
+#[tokio::test]
+async fn aggregate_legacy_gateway_returns_typed_unsupported_without_lifecycle_upload() {
+    use deskdive::{
+        config::EpochSnapshot,
+        models::{
+            LifecycleOperation, ProfileConfig, aggregate,
+            brain::{EpochRotation, history::EpochRotationReason},
+        },
+    };
+    let rotation = EpochRotation {
+        connection_id: ConnectionId(1),
+        prompt_epoch: EpochId(1),
+        reason: EpochRotationReason::MemoryReloaded,
+    };
+    for (input, operation) in [
+        (
+            BrainInput::FlushEpoch {
+                rotation,
+                replacement: Arc::new(EpochSnapshot {
+                    execution_mode: ExecutionMode::Standard,
+                    anchors: Default::default(),
+                    summary: String::new(),
+                    memory: None,
+                }),
+            },
+            LifecycleOperation::InstallSnapshot,
+        ),
+        (BrainInput::RotateEpoch(rotation), LifecycleOperation::Drain),
+        (
+            BrainInput::Pointing {
+                epoch: rotation.epoch(),
+                observation: observation(),
+                scene_revision: 4,
+                cue: PointingCue {
+                    observation_id: 19,
+                    point: Some(NormPoint { x: 0.5, y: 0.5 }),
+                },
+            },
+            LifecycleOperation::Pointing,
+        ),
+    ] {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let bundle = aggregate::build(
+            &ProfileConfig {
+                adapter: "aggregate".into(),
+                endpoint: Some(format!("ws://{}", listener.local_addr().unwrap())),
+                ..Default::default()
+            },
+            Some("fixture"),
+        )
+        .unwrap();
+        assert!(!bundle.brain.supports_pointing());
+        assert!(matches!(
+            bundle.brain.check_memory_reload(),
+            Err(ModelError::Unsupported(LifecycleOperation::InstallSnapshot))
+        ));
+        let mut client = Client::open(bundle, context(ExecutionMode::Standard));
+        let mut ws = tokio_tungstenite::accept_async(
+            timeout(WAIT, listener.accept()).await.unwrap().unwrap().0,
+        )
+        .await
+        .unwrap();
+        client
+            .input
+            .unbounded_send(BrainInput::Text("legacy command".into()))
+            .unwrap();
+        assert_eq!(read(&mut ws).await["input"]["text"], "legacy command");
+        client.input.unbounded_send(input).unwrap();
+        assert!(
+            matches!(timeout(WAIT, client.events.next()).await.unwrap(), Some(Err(ModelError::Unsupported(actual))) if actual == operation)
+        );
+        assert!(
+            !matches!(timeout(WAIT, ws.next()).await.unwrap(), Some(Ok(message)) if message.is_text())
+        );
     }
 }
 

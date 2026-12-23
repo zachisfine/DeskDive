@@ -197,6 +197,7 @@ impl DaemonServer {
             let follow = server.follow(id, adapter);
             tokio::pin!(follow);
             if let Some(mut events) = events {
+                let mut failure = None;
                 let cause = loop {
                     tokio::select! {
                         biased;
@@ -210,17 +211,23 @@ impl DaemonServer {
                                 };
                             }
                             Some(Ok(_)) => continue,
-                            Some(Err(e)) => {
-                                tracing::warn!(%e, "Uplink input monitoring failed");
+                            Some(Err(_)) => {
+                                failure = Some("monitor_error");
                                 break PauseCause::MonitorLost;
                             }
-                            None => break PauseCause::MonitorLost,
+                            None => {
+                                failure = Some("monitor_closed");
+                                break PauseCause::MonitorLost;
+                            }
                         }
                     }
                 };
                 // Only the owner counts Escape edges, even if both subscriptions fire.
-                if let Err(e) = server.control().pause_for(cause).await {
-                    tracing::error!(%e, "Failed to pause active uplink");
+                let settled = server.control().pause_for(cause).await;
+                if let Some(kind) = failure {
+                    tracing::warn!(kind, paused = settled.is_ok(), "uplink_monitor_failed");
+                } else if settled.is_err() {
+                    tracing::error!("uplink_pause_failed");
                 }
             }
             follow.await;

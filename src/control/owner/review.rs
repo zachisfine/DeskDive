@@ -49,12 +49,20 @@ pub(super) struct Pending {
     pub(super) entry_watch: Option<BoxFuture<'static, ReviewRejection>>,
     origin: ProposalOrigin,
     tool: Option<String>,
+    external: bool,
+    exchange: Option<ExchangeRef>,
     pub(super) grant: Option<GrantLease>,
     options: SubmitOptions,
     pub(super) withdrawn: bool,
+    /// Reserved for the interval between physical acceptance and dispatch.
+    rechecking: bool,
 }
 
 impl Pending {
+    pub(super) fn rechecking(&self) -> bool {
+        self.rechecking
+    }
+
     pub(super) fn withdraw(&mut self, id: Option<&str>) -> bool {
         // A model may withdraw its own proposal. The prompt belongs to the user.
         if let Some(tool) = &self.tool
@@ -67,21 +75,26 @@ impl Pending {
     }
 
     pub(super) fn matches_withdrawal(&self, tool: &ToolCall) -> bool {
-        self.origin == tool.origin && self.tool.as_ref() == Some(&tool.command_id)
+        self.origin == tool.origin
+            && self.exchange == tool.exchange
+            && self.tool.as_ref() == Some(&tool.command_id)
     }
 }
 
 async fn check_entry(
     desktop: &dyn DesktopBackend,
     original: &TextEntryEvidence,
+    policy: &Policy,
+    attempt: &Attempt,
 ) -> Result<(), ReviewRejection> {
-    match desktop.text_entry_evidence().await {
-        Ok(live) if live == *original => Ok(()),
-        Ok(TextEntryEvidence::Protected | TextEntryEvidence::Unavailable) | Err(_) => {
-            Err(ReviewRejection::EntryBlocked)
-        }
-        Ok(_) => Err(ReviewRejection::FocusChanged),
-    }
+    TextEntryEvidence::with_probe(async {
+        let live = desktop
+            .text_entry_evidence()
+            .await
+            .map_err(|_| ReviewRejection::EntryBlocked)?;
+        policy.check_entry(attempt, &live, original)
+    })
+    .await
 }
 
 impl Work {
@@ -93,9 +106,14 @@ impl Work {
             return Ok(());
         };
         self.wait(async {
-            check_entry(self.desktop.as_ref(), original)
-                .await
-                .map_err(ControlError::ReviewRejected)
+            check_entry(
+                self.desktop.as_ref(),
+                original,
+                &self.policy,
+                self.attempt.as_ref().unwrap(),
+            )
+            .await
+            .map_err(ControlError::ReviewRejected)
         })
         .await
     }
@@ -132,12 +150,20 @@ impl Owner {
             }
             Some(application.clone())
         } else {
-            None
+            self.attempt
+                .as_ref()
+                .and_then(|a| a.resolved.get())
+                .and_then(|pin| match &pin.step {
+                    ResolvedStep::LaunchApp(id) => Some(id.clone()),
+                    _ => None,
+                })
         };
         self.review_ctrl = false;
+        self.revoke_connections(true);
+        self.motion.clear();
         self.status.state = Reviewing;
         self.status.review_id = Some(review_id);
-        let original_bounds = if reply.caller.is_some() {
+        let original_bounds = if reply.local() {
             self.client_observation.as_ref().or(self.last.as_ref())
         } else {
             self.last.as_ref()
@@ -162,10 +188,14 @@ impl Owner {
         // cancellation and the original deadline while AX is in flight.
         let entry_watch = entry.clone().map(|original| {
             let desktop = self.desktop.clone();
+            let policy = self.policy.clone();
+            let attempt = self.attempt.clone().unwrap();
             Box::pin(async move {
                 loop {
                     tokio::time::sleep(Duration::from_millis(250)).await;
-                    if let Err(reason) = check_entry(desktop.as_ref(), &original).await {
+                    if let Err(reason) =
+                        check_entry(desktop.as_ref(), &original, &policy, &attempt).await
+                    {
                         return reason;
                     }
                 }
@@ -179,15 +209,18 @@ impl Owner {
             entry_watch,
             origin: reply.origin.clone(),
             tool: reply.tool.take(),
+            external: reply.external,
+            exchange: reply.exchange,
             grant: reply.grant.take(),
             options: reply.options,
             withdrawn: false,
+            rechecking: false,
         });
         let mut scene = self.scene();
         let context = self.hud_context();
         self.job = Some(Box::pin(async move {
             let result = async {
-                work.wait(work.desktop.release_all_inputs()).await?;
+                work.wait(hold::release(&work.desktop)).await?;
                 let frame = work.capture(work.capture_request.clone()).await?;
                 if let Some(TextEntryEvidence::UnknownFocus {
                     application,
@@ -200,17 +233,26 @@ impl Owner {
                     return Err(ControlError::ReviewRejected(ReviewRejection::FocusChanged));
                 }
                 scene.bounds = frame.bounds;
-                let pin = match update {
-                    Update::Ready(Action::Wait(delay)) => ResolvedAction::wait(&frame, delay),
-                    _ => {
-                        work.resolve(&update, &frame, original_bounds.unwrap_or(frame.bounds))
-                            .await?
+                let pin = if let Some(pin) = work.attempt.as_ref().and_then(|a| a.resolved.get()) {
+                    ResolvedAction {
+                        observation_id: frame.observation_id,
+                        ..pin.clone()
                     }
+                } else if let Update::Ready(Action::Wait(delay)) = update {
+                    ResolvedAction::wait(&frame, delay)
+                } else {
+                    work.resolve(&update, &frame, original_bounds.unwrap_or(frame.bounds))
+                        .await?
                 };
                 if !gate::on_display(&pin, &frame.monitors) {
                     return Err(ControlError::InvalidRequest(
                         "Target outside captured display".into(),
                     ));
+                }
+                if let Some(a) = &work.attempt {
+                    work.evaluate(&frame, &pin).await?;
+                    a.progress.lock().unwrap().evidence.reviewed =
+                        Some(work.target(&frame, None).await?.observation);
                 }
                 work.recheck_entry(entry.as_ref()).await?;
                 work.present_review(scene, context, prompt, pin.preview(), timeout)
@@ -318,9 +360,12 @@ impl Owner {
         let entry = pending.entry.clone();
         let baseline = (pin.observation_id, pin.bounds);
         let mut work = self.work();
+        let nodes = work.semantic.as_ref().map(|_| pending.update.clone());
         let mut scene = self.scene();
         scene.pill = PillState::Running;
         let context = self.hud_context();
+        self.motion.clear();
+        self.pending.as_mut().unwrap().rechecking = true;
         self.job = Some(Box::pin(async move {
             let result = async {
                 let Some(before) = work
@@ -334,11 +379,28 @@ impl Owner {
                 };
                 let after = work.capture(work.capture_request.clone()).await?;
                 gate::recheck(&before, &after, &pin).map_err(ControlError::ReviewRejected)?;
+                if let Some(update) = nodes {
+                    work.check_nodes(&update, &after).await.map_err(|code| {
+                        work.attempt.as_ref().unwrap().refuse(code);
+                        ControlError::ReviewRejected(if code == RefusalCode::ProtectedEntry {
+                            ReviewRejection::EntryBlocked
+                        } else {
+                            ReviewRejection::TargetChanged
+                        })
+                    })?;
+                }
+                work.recheck_policy_target(&after).await?;
                 work.recheck_entry(entry.as_ref()).await?;
                 work.wait(work.overlay.present_hud(scene, context)).await?;
                 // Keep the original evidence, withdrawal and deadline live
                 // through the last capture, before handing off to execution.
                 work.refresh_review(&before, &pin).await?;
+                let fresh = work.last.as_ref().unwrap();
+                work.recheck_policy_target(fresh).await?;
+                if let Some(a) = &work.attempt {
+                    a.progress.lock().unwrap().evidence.rechecked =
+                        Some(work.target(fresh, None).await?.observation);
+                }
                 work.recheck_entry(entry.as_ref()).await
             }
             .await;
@@ -364,6 +426,8 @@ impl Owner {
             options: pending.options,
             still: matches!(pending.update, Update::StillExport),
             tool: pending.tool,
+            external: pending.external,
+            exchange: pending.exchange,
             grant: pending.grant,
             ..Destination::new(pending.origin)
         };
@@ -382,6 +446,11 @@ impl Owner {
                 ReviewRejection::AuthorityLost
             }
             Ok(()) => {
+                self.review_fact(approval.review_id(), ReviewDisposition::Accepted);
+                if reply.external {
+                    self.remote
+                        .transition(crate::host::ExternalTurnState::Executing);
+                }
                 self.status.state = Running;
                 self.execute(pending.update, reply, Some((approval, pin, pending.entry)));
                 return;
@@ -396,7 +465,29 @@ impl Owner {
                 return;
             }
         };
+        self.review_fact(approval.review_id(), ReviewDisposition::Rejected(reason));
+        let mut node_refusal = None;
+        if let Some(a) = &self.attempt {
+            let code = a
+                .progress
+                .lock()
+                .unwrap()
+                .refusal
+                .unwrap_or(RefusalCode::StaleTarget);
+            if a.semantic.is_some()
+                && matches!(
+                    reason,
+                    ReviewRejection::FocusChanged
+                        | ReviewRejection::DisplayChanged
+                        | ReviewRejection::TargetChanged
+                        | ReviewRejection::EntryBlocked
+                )
+            {
+                node_refusal = Some(ResultMsg::Failed(code.label().into()));
+            }
+            a.refuse(code);
+        }
         let failure = self.reject_review(reason).await;
-        self.finish_review(approval, Some(reply), Ok(failure));
+        self.finish_review(approval, Some(reply), Ok(node_refusal.unwrap_or(failure)));
     }
 }

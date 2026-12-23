@@ -35,12 +35,25 @@ pub struct Cli {
     #[arg(long, global = true)]
     /// Emit one machine-readable JSON result.
     pub json: bool,
+    /// Set the logging level and optional domain overrides (e.g. warn,control=debug).
+    #[arg(long, global = true, value_name = "SPEC")]
+    pub log: Option<String>,
+    /// Select the operational log format.
+    #[arg(long, global = true, value_name = "text|jsonl")]
+    pub log_format: Option<String>,
+    /// Write logs here, or read this file with daemon logs.
+    #[arg(long, global = true, value_name = "PATH")]
+    pub log_file: Option<PathBuf>,
     #[arg(long,global=true,value_parser=parse_locale)]
     pub locale: Option<Locale>,
     #[arg(long,global=true,value_parser=parse_enum::<HudAnchor>)]
     pub hud_anchor: Option<HudAnchor>,
     #[arg(long,global=true,value_parser=parse_enum::<HudStyle>)]
     pub hud_style: Option<HudStyle>,
+    #[arg(long, global = true, value_parser = ["auto"])]
+    pub hud: Option<String>,
+    #[arg(long, global = true, value_parser = clap::builder::NonEmptyStringValueParser::new())]
+    pub hud_monitor: Option<String>,
     #[arg(long, global = true)]
     pub skin: Option<SkinId>,
     /// Load model routes and profiles from a TOML file.
@@ -73,6 +86,12 @@ pub struct Cli {
 
 #[derive(Subcommand)]
 pub enum Command {
+    Events {
+        #[arg(long, required = true, action = clap::ArgAction::SetTrue)]
+        jsonl: bool,
+        #[arg(long, default_value_t = 0)]
+        after: u64,
+    },
     /// Inspect or explicitly migrate the settings file.
     #[command(subcommand)]
     Config(ConfigCommand),
@@ -215,6 +234,7 @@ impl Cli {
                 .unwrap_or_else(Locale::detect_system),
             monitor_id: config.control.monitor_id.clone(),
         }
+        .with_hud_monitor(self.hud_monitor.clone().or_else(|| ui.hud_monitor.clone()))
     }
 }
 #[derive(Subcommand)]
@@ -525,6 +545,26 @@ pub fn print_result_localized(data: &impl Serialize, json: bool, locale: Locale)
         match value {
             Value::Object(map) => {
                 for (key, value) in map {
+                    if parent == "session"
+                        && key == "supervision"
+                        && let Ok(details) = serde_json::from_value::<
+                            crate::control::SupervisionStatus,
+                        >(value.clone())
+                    {
+                        for msg in details.messages() {
+                            writeln!(out, "{:indent$}{}", "", catalog.text(msg))?;
+                        }
+                        writeln!(
+                            out,
+                            "{:indent$}{}",
+                            "",
+                            value["surface"].as_str().unwrap_or_default()
+                        )?;
+                        if details.companion.enabled {
+                            fields(out, &value["companion"], catalog, "companion", indent)?;
+                        }
+                        continue;
+                    }
                     let label = field_label(parent, key).map_or(key.as_str(), |k| catalog.text(k));
                     write!(out, "{:indent$}{label}", "")?;
                     if value.is_object() || value.is_array() {
@@ -696,6 +736,7 @@ pub async fn dispatch_self_check(
 
 mod management;
 pub use management::{
-    DaemonProcess, ManagementError, dispatch_config, dispatch_credentials, dispatch_daemon,
-    dispatch_management, dispatch_provider, ipc_error_exit, ipc_output,
+    DaemonProcess, ManagementError, StartupCode, StartupFailure, StartupStage, dispatch_config,
+    dispatch_credentials, dispatch_daemon, dispatch_management, dispatch_provider, ipc_error_exit,
+    ipc_output,
 };

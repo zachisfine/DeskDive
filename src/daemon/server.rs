@@ -9,7 +9,7 @@ use crate::{
         SessionResetOutcome, SessionResetReason, SessionState,
     },
     desktop::DesktopBackend,
-    host::{Host, HostError, HostObservation, LocalHost, ObserveResult},
+    host::{ExternalHost, Host, HostError, HostObservation, LocalHost, ObserveResult},
     models::{BrainPlan, Catalog, RoutePlan},
     overlay::{
         HudOptions, Overlay,
@@ -31,6 +31,7 @@ use tokio_util::sync::CancellationToken;
 use uuid::Uuid;
 
 mod jobs;
+mod persistent;
 use jobs::Job;
 
 #[derive(Clone)]
@@ -52,6 +53,9 @@ struct Resident {
     job: Mutex<Option<Job>>,
     progress: std::sync::Mutex<VecDeque<jobs::JobProgress>>,
     desktop: Option<Arc<dyn DesktopBackend>>,
+    frame_tap: crate::config::FrameTapSettings,
+    privacy: crate::config::PrivacySettings,
+    capture: crate::desktop::CaptureRequest,
     tray: Arc<dyn crate::tray::TrayHost>,
     recording: Option<RecordingController>,
     watcher: Option<Arc<Watcher>>,
@@ -77,6 +81,7 @@ impl From<HostError> for Failure {
             HostError::Busy(owner) => Self::Busy(owner),
             HostError::Blocked(_) => Self::Invalid("blocked"),
             HostError::Invalid(_) => Self::Invalid("invalid_request"),
+            HostError::ProtocolMismatch(_) => Self::Invalid("protocol_mismatch"),
             _ => Self::Invalid("control_unavailable"),
         }
     }
@@ -229,6 +234,9 @@ impl DaemonServer {
             ..Default::default()
         };
         Ok(Self(Arc::new(Resident {
+            frame_tap: app.frame_tap.clone(),
+            privacy: app.privacy.clone(),
+            capture: crate::control::ControlConfig::from(app).capture,
             host: LocalHost::new(control).with_monitor(app.control.monitor_id.clone()),
             root,
             active_route,
@@ -254,6 +262,17 @@ impl DaemonServer {
             voice_device: None,
             panel: Default::default(),
         })))
+    }
+
+    /// Install the native provider on the host shared by local and IPC clients.
+    pub fn with_semantic_provider(
+        self,
+        provider: Arc<dyn crate::desktop::semantic::SemanticProvider>,
+    ) -> Self {
+        let mut resident =
+            Arc::into_inner(self.0).expect("attach semantic provider before sharing the server");
+        resident.host = resident.host.with_semantic_provider(provider);
+        Self(Arc::new(resident))
     }
 
     /// Attach the local operator's recorder before cloning the server.
@@ -377,8 +396,8 @@ impl DaemonServer {
                     change = changes.recv() => match change {
                         Ok(crate::control::SessionEvent::State(state)) => {
                             if matches!(state, SessionState::Paused | SessionState::Terminated)
-                                && let Err(e) = server.cancel_active(None).await {
-                                tracing::error!(?e, "Failed to cancel active uplink");
+                                && server.cancel_active(None).await.is_err() {
+                                tracing::error!("uplink_cancel_failed");
                             }
                             server.refresh_panel().await;
                         }
@@ -391,15 +410,15 @@ impl DaemonServer {
             if let Some(worker) = worker
                 && let Err(e) = worker.await
             {
-                tracing::warn!(%e, "Watcher stopped unexpectedly");
+                tracing::warn!(panic = e.is_panic(), "watcher_stopped");
             }
         })
     }
 
     async fn shutdown(&self) {
         // Revoke authority and release synthetic inputs before waiting for the encoder.
-        if let Err(e) = self.stop().await {
-            tracing::error!(?e, "Host shutdown failed");
+        if self.stop().await.is_err() {
+            tracing::error!("host_shutdown_failed");
         }
         if let Some(recording) = &self.0.recording {
             recording.shutdown().await;
@@ -423,6 +442,7 @@ impl DaemonServer {
         let (session, still_export) = self.control().client_status().await?;
         let grant_owner = session.grant_owner;
         Ok(DaemonStatus {
+            prompt_report: true,
             session,
             still_export,
             grant_owner,
@@ -450,20 +470,20 @@ impl DaemonServer {
             let root = self.0.root.clone();
             let (last_trace, available_skins) = tokio::task::spawn_blocking(move || {
                 let last = ledger.latest_spatial_trace(7).unwrap_or_else(|e| {
-                    tracing::warn!(%e, "Cannot read replay history");
+                    tracing::warn!(kind = ?e.kind(), "history_read_failed");
                     None
                 });
                 let skins = SkinCatalog::new(&root)
                     .and_then(|cat| cat.list_skins())
                     .unwrap_or_else(|e| {
-                        tracing::warn!(%e, "Cannot list skins");
+                        tracing::warn!(kind = ?e.kind(), "skin_list_failed");
                         Vec::new()
                     });
                 (last, skins)
             })
             .await
             .unwrap_or_else(|e| {
-                tracing::error!(%e, "Panel refresh aborted");
+                tracing::error!(panic = e.is_panic(), "panel_refresh_aborted");
                 Default::default()
             });
             self.publish_panel(Some(QuickPanel {
@@ -492,8 +512,8 @@ impl DaemonServer {
         if let Some(recording) = &self.0.recording {
             panel.recording = recording.status();
         }
-        if let Err(e) = self.0.tray.update(panel.clone()) {
-            tracing::warn!(%e, "Tray update failed");
+        if self.0.tray.update(panel.clone()).is_err() {
+            tracing::warn!("tray_update_failed");
         }
         self.0.overlay.set_quick_panel(panel.clone());
     }
@@ -507,11 +527,11 @@ impl DaemonServer {
 
     /// Origin is chosen by an in-process caller. Wire prompts are always CLI.
     pub async fn prompt(&self, owner: GrantOwner, text: String) -> IpcResponse {
-        self.run_prompt(owner, text)
+        self.run_prompt(owner, text, false)
             .await
             .unwrap_or_else(Into::into)
     }
-    async fn run_prompt(&self, owner: GrantOwner, text: String) -> Response {
+    async fn run_prompt(&self, owner: GrantOwner, text: String, with_report: bool) -> Response {
         let origin = match owner {
             GrantOwner::Cli => CommandOrigin::Cli,
             GrantOwner::Tui => CommandOrigin::Tui,
@@ -539,14 +559,22 @@ impl DaemonServer {
             _ => {}
         }
         // Disconnecting a client must not release ownership of an executing turn.
-        let outcome = tokio::spawn(async move {
+        let report = tokio::spawn(async move {
             let _grant = grant;
-            control.command_with_origin(origin, text).await
+            control.command_report(origin, text).await
         })
         .await
         .map_err(|_| Failure::Invalid("command_aborted"))??;
+        let outcome = report.outcome;
         self.0.overlay.set_companion_outcome(outcome);
-        Ok(IpcResponse::CommandOutcome(outcome))
+        Ok(if with_report {
+            IpcResponse::PromptReport {
+                outcome,
+                failure: report.failure,
+            }
+        } else {
+            IpcResponse::CommandOutcome(outcome)
+        })
     }
 
     pub async fn request(&self, request: IpcRequest) -> IpcResponse {
@@ -556,8 +584,37 @@ impl DaemonServer {
         use IpcRequest::*;
         let control = self.control();
         match request {
+            ReadSessionEvents { after } => {
+                use crate::session_events::SessionEventStream;
+                let reader = self.control().session_events().await?;
+                let events = tokio::task::spawn_blocking(move || reader.read_after(after))
+                    .await
+                    .map_err(|_| Failure::Invalid("unavailable"))?;
+                return Ok(IpcResponse::SessionEvents(events));
+            }
             Status | StatusCurrent => return Ok(IpcResponse::Status(self.status().await?)),
-            Prompt { text } => return self.run_prompt(GrantOwner::Cli, text).await,
+            External(wire) => {
+                wire.validate(self.instance())?;
+                let mut reply = self.0.host.request(wire.request).await?;
+                if let crate::host::ExternalReply::Status(status) = &mut reply {
+                    status.recording = self
+                        .0
+                        .recording
+                        .as_ref()
+                        .is_some_and(|r| r.status().is_active());
+                }
+                return Ok(IpcResponse::External(reply));
+            }
+            Prompt { text } => return self.run_prompt(GrantOwner::Cli, text, false).await,
+            PromptWithReport { text, nonce } => {
+                let instance = self.instance();
+                if nonce != instance.nonce
+                    || instance.protocol_version != crate::host::IPC_PROTOCOL_VERSION
+                {
+                    return Err(Failure::Invalid("protocol_mismatch"));
+                }
+                return self.run_prompt(GrantOwner::Cli, text, true).await;
+            }
             Observe(request) => return Ok(self.0.host.observe(request, None).await?.into()),
             ObserveRoi { request, roi } => {
                 return Ok(self.0.host.observe(request, Some(roi)).await?.into());
@@ -970,10 +1027,15 @@ fn spawn_console(exe: &std::path::Path, config_path: &std::path::Path) -> bool {
     }
 }
 
-#[cfg(all(test, not(target_os = "windows"), not(target_os = "macos")))]
+#[cfg(test)]
 mod tests {
-    use super::LINUX_TERMINAL_LAUNCHERS;
+    use super::*;
+    use crate::host::{
+        ExternalReply, ExternalRequest, HostError, IpcHost, RequestId, RequestState,
+        local::test_host,
+    };
 
+    #[cfg(all(not(target_os = "windows"), not(target_os = "macos")))]
     #[test]
     fn open_console_supports_ghostty() {
         // Regression: on machines whose only installed terminal is Ghostty,
@@ -986,5 +1048,146 @@ mod tests {
                 .any(|entry| entry.0 == "ghostty" && entry.1 == expected),
             "Open console must try ghostty on Linux"
         );
+    }
+
+    #[tokio::test]
+    async fn external_v2_fences_the_nonce_before_routing_and_keeps_the_registration() {
+        let (local, desktop) = test_host().await;
+        let dir = tempfile::tempdir().unwrap();
+        let server = DaemonServer::new(
+            local.control().clone(),
+            Arc::new(crate::overlay::FakeOverlay::new()),
+            dir.path().join("app.toml"),
+            &AppConfig::default(),
+            JsonlLedger::new(dir.path().join("logs")).unwrap(),
+        )
+        .unwrap();
+        #[cfg(unix)]
+        let endpoint = dir.path().join("run/test.sock");
+        #[cfg(windows)]
+        let endpoint = PathBuf::from(format!(r"\\.\pipe\deskdive-{}", Uuid::new_v4()));
+        let task = spawn_ipc_server(&endpoint, server.clone()).unwrap();
+        let ipc = Arc::new(LocalIpcClient::new(endpoint));
+        let host = IpcHost::new(ipc.clone());
+        let ext = host.external().unwrap();
+        let ExternalReply::Registered(caps) =
+            ext.request(ExternalRequest::RegisterClient).await.unwrap()
+        else {
+            panic!()
+        };
+        let client = caps.client_scope;
+        let request_id = RequestId(1);
+        let begin = ExternalRequest::BeginTurn { client, request_id };
+        let stale = IpcRequest::External(ExternalIpcRequest {
+            nonce: Uuid::new_v4(),
+            request: begin.clone(),
+        });
+        assert!(
+            matches!(ipc.request(stale).await.unwrap(), IpcResponse::Error {code, ..} if code == "protocol_mismatch")
+        );
+        assert_eq!(local.status().await.unwrap().state, SessionState::Ready);
+        let reply = ext.request(begin).await.unwrap();
+        assert!(matches!(
+            &reply,
+            ExternalReply::Result(RequestState::Begun(_))
+        ));
+        assert_eq!(
+            ext.request(ExternalRequest::GetResult { client, request_id })
+                .await
+                .unwrap(),
+            reply
+        );
+
+        let observe = |include_image, since_observation_id| ExternalRequest::Observe {
+            client,
+            include_image,
+            since_observation_id,
+            monitor_id: None,
+            roi: None,
+            max_size: None,
+        };
+        assert!(matches!(
+            ext.request(observe(false, Some(1))).await,
+            Err(HostError::Invalid(_))
+        ));
+        if !caps.operations.semantic_only {
+            assert!(matches!(
+                ext.request(observe(false, None)).await,
+                Err(HostError::Unavailable(_))
+            ));
+        }
+        assert!(desktop.observations().is_empty());
+        let ExternalReply::Image {
+            viewport,
+            result: ObserveResult::Full(_),
+        } = ext.request(observe(true, None)).await.unwrap()
+        else {
+            panic!()
+        };
+        let next = ext
+            .request(observe(true, Some(viewport.source.observation_id.get())))
+            .await
+            .unwrap();
+        let ExternalReply::Image {
+            result: ObserveResult::Unchanged { .. },
+            viewport,
+        } = next
+        else {
+            panic!()
+        };
+        assert_eq!(server.host().jpeg_encodes(), 1);
+        // A separate short-lived request must reach the Owner while the
+        // first connection is still awaiting the held step's settlement.
+        let hold = ExternalRequest::Act {
+            client,
+            request_id: RequestId(2),
+            action: crate::host::ActRequest {
+                observation: viewport.source,
+                coordinates: Default::default(),
+                options: Default::default(),
+                action: crate::host::ExternalAction::Hold(crate::control::HoldSpec {
+                    duration_ms: 1000.try_into().unwrap(),
+                    inputs: crate::control::HeldGroup::Keys {
+                        keys: crate::control::HeldKeys::One(["a".into()]),
+                        modifier: None,
+                    },
+                }),
+            },
+        };
+        let release = async {
+            while desktop.held_keys().is_empty() {
+                tokio::task::yield_now().await;
+            }
+            let ExternalReply::Result(RequestState::InFlight(step)) = ext
+                .request(ExternalRequest::GetResult {
+                    client,
+                    request_id: RequestId(2),
+                })
+                .await
+                .unwrap()
+            else {
+                panic!()
+            };
+            ext.request(ExternalRequest::Release {
+                client,
+                request_id: RequestId(3),
+                step,
+            })
+            .await
+            .unwrap()
+        };
+        let (held, released) = tokio::time::timeout(std::time::Duration::from_millis(750), async {
+            tokio::join!(ext.request(hold), release)
+        })
+        .await
+        .unwrap();
+        assert_eq!(released, ExternalReply::Result(RequestState::Completed));
+        assert!(matches!(
+            held.unwrap(),
+            ExternalReply::Result(RequestState::Submitted(_))
+        ));
+        assert!(desktop.held_keys().is_empty());
+        server.cancellation_token().cancel();
+        task.await.unwrap().unwrap();
     }
 }

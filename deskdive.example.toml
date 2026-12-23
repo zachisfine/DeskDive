@@ -4,6 +4,14 @@
 # The selected brain receives commands and screen captures.
 version = 1
 
+# Operational logs go to stderr by default, or run/daemon.log for the daemon.
+# Bare filenames use run/. Set max_file_bytes = 0 to disable log files.
+# [logging]
+# level = "warn"
+# format = "text"
+# max_file_bytes = 2097152
+# file = "daemon.log"
+
 # Shared provider with per-role model overrides (no provider-level model forced).
 [providers.shared]
 kind = "deepseek-chat"

@@ -25,9 +25,28 @@ pub(super) fn point(p: NormPoint) -> bool {
     (0.0..=1.0).contains(&p.x) && (0.0..=1.0).contains(&p.y)
 }
 
-pub(super) struct Annotations {
-    pub bounds: Rect,
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum AnnotationOwner {
+    Session,
+    Client(crate::host::ClientId),
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum AnnotationLifecycle {
+    UntilCleared,
+    ClearOnHover,
+}
+
+/// Retains the canvas reference rectangle across repaint and monitor changes.
+/// Legacy scenes have neither a bound ObservationRef nor a topology revision.
+#[derive(Clone, Debug, PartialEq)]
+pub struct AnnotationLayer {
+    pub owner: AnnotationOwner,
+    pub source_observation: Option<crate::desktop::ObservationRef>,
+    pub source_bounds: Rect,
+    pub topology_revision: Option<u64>,
     pub shapes: Vec<OverlayShape>,
+    pub lifecycle: AnnotationLifecycle,
 }
 
 pub(super) fn append(

@@ -876,6 +876,17 @@ impl Windows {
             panel: self.panel.interactive_cg(self.panel.input.map(|s| s.rect)),
         }));
     }
+    pub(super) fn confirm_pill_visible(&mut self) -> ResultOf<()> {
+        unsafe {
+            let window = self.pill.window.0;
+            msg!(window, c"displayIfNeeded", ());
+            if !self.pill.ordered || msg!(window, c"isVisible", ObjcBool) == NO {
+                return Err(OverlayError::sharing_unavailable());
+            }
+        }
+        Ok(())
+    }
+
     pub(super) fn set_visible(&mut self, visible: bool) -> Result<(), OverlayError> {
         if self.visible == visible {
             return Ok(());

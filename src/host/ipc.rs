@@ -6,19 +6,26 @@ use std::{
 use futures::{TryFutureExt, future::BoxFuture};
 
 use super::{
-    Host, HostError, HostObservation, IPC_PROTOCOL_VERSION, ObserveResult, ObserveToken,
-    SubmissionOutcome, observation::crop,
+    ExternalHost, ExternalReply, ExternalRequest, Host, HostError, HostObservation,
+    IPC_PROTOCOL_VERSION, ObserveResult, ObserveToken, SubmissionOutcome, observation::crop,
 };
 use crate::{
     control::{CommandOutcome, ControlStatus, Envelope, GrantOwner, SessionResetOutcome, Update},
-    daemon::{DaemonIpc, IpcRequest, IpcResponse},
+    daemon::{DaemonIpc, ExternalIpcRequest, IpcRequest, IpcResponse},
     desktop::{CaptureRequest, Rect},
 };
+
+pub(crate) const EXTERNAL_UNSUPPORTED: &str = "external operations unsupported";
 
 #[derive(Clone)]
 pub struct IpcHost {
     ipc: Arc<dyn DaemonIpc>,
     submit_peer: Arc<Mutex<SubmitPeer>>,
+    // Pin the initial negotiation even if a later read sees a replacement.
+    prompt_peer: Arc<std::sync::OnceLock<(uuid::Uuid, bool)>>,
+    // Status probes may discover a replacement daemon. Never rebind an
+    // existing external client or its mutation IDs to that replacement.
+    external_nonce: Arc<tokio::sync::OnceCell<uuid::Uuid>>,
 }
 
 #[derive(Default)]
@@ -32,6 +39,8 @@ impl IpcHost {
         Self {
             ipc,
             submit_peer: Default::default(),
+            prompt_peer: Default::default(),
+            external_nonce: Default::default(),
         }
     }
 
@@ -52,10 +61,25 @@ impl IpcHost {
         }
     }
 
-    async fn request(&self, request: IpcRequest) -> Result<IpcResponse, HostError> {
+    async fn ipc_request(&self, request: IpcRequest) -> Result<IpcResponse, HostError> {
+        let external = matches!(request, IpcRequest::External(_));
         let submitting = matches!(
             request,
-            IpcRequest::Submit { .. } | IpcRequest::SubmitWithOptions { .. }
+            IpcRequest::PromptWithReport { .. }
+                | IpcRequest::Prompt { .. }
+                | IpcRequest::Submit { .. }
+                | IpcRequest::SubmitWithOptions { .. }
+                | IpcRequest::External(ExternalIpcRequest {
+                    request: ExternalRequest::Act { .. }
+                        | ExternalRequest::Annotate { .. }
+                        | ExternalRequest::BeginTurn { .. }
+                        | ExternalRequest::Finish { .. }
+                        | ExternalRequest::ReleaseAll
+                        | ExternalRequest::Release { .. }
+                        | ExternalRequest::TakeCommand { .. }
+                        | ExternalRequest::Companion { .. },
+                    ..
+                })
         );
         let reply = self.ipc.request(request).await;
         if submitting
@@ -71,6 +95,12 @@ impl IpcHost {
             return Err(HostError::Unavailable(format!(
                 "IPC submission reply lost ({error}). Outcome unknown. Check status before retrying."
             )));
+        }
+        if external
+            && (matches!(&reply, Ok(IpcResponse::Error { code, .. }) if matches!(code.as_str(), "unknown_variant" | "invalid_data"))
+                || matches!(&reply, Err(e) if matches!(e.kind(), io::ErrorKind::UnexpectedEof | io::ErrorKind::InvalidData)))
+        {
+            return Err(HostError::ProtocolMismatch(EXTERNAL_UNSUPPORTED.into()));
         }
         self.check_reply(reply).await
     }
@@ -141,7 +171,7 @@ impl IpcHost {
     }
 
     pub async fn daemon_status(&self) -> Result<crate::daemon::DaemonStatus, HostError> {
-        match self.request(IpcRequest::StatusCurrent).await? {
+        match self.ipc_request(IpcRequest::StatusCurrent).await? {
             IpcResponse::Status(status) => {
                 let Some(instance) = status
                     .instance
@@ -152,6 +182,8 @@ impl IpcHost {
                         "Upgrade daemon to IPC v{IPC_PROTOCOL_VERSION}"
                     )));
                 };
+                self.prompt_peer
+                    .get_or_init(|| (instance.nonce, status.prompt_report));
                 // Each request reconnects. The same endpoint can now belong to an older daemon.
                 let mut peer = self.submit_peer.lock().unwrap();
                 if peer.nonce != Some(instance.nonce) {
@@ -166,6 +198,41 @@ impl IpcHost {
         }
     }
 
+    /// Send exactly one mutation. Only a peer that did not advertise reports
+    /// on initial attachment receives the legacy request.
+    pub async fn prompt(
+        &self,
+        text: String,
+    ) -> Result<
+        (
+            Option<CommandOutcome>,
+            Option<crate::control::FailureDetail>,
+        ),
+        HostError,
+    > {
+        if self.prompt_peer.get().is_none() {
+            self.daemon_status().await?;
+        }
+        let &(nonce, supported) = self.prompt_peer.get().expect("negotiated status");
+        if self.submit_peer.lock().unwrap().nonce != Some(nonce) {
+            return Err(HostError::ProtocolMismatch(
+                "daemon instance changed".into(),
+            ));
+        }
+        if !supported {
+            return Ok((self.command(IpcRequest::Prompt { text }).await?, None));
+        }
+        match self
+            .ipc_request(IpcRequest::PromptWithReport { text, nonce })
+            .await?
+        {
+            IpcResponse::PromptReport { outcome, failure } => Ok((Some(outcome), failure)),
+            _ => Err(HostError::ProtocolMismatch(
+                "Unexpected IPC prompt response".into(),
+            )),
+        }
+    }
+
     /// Session controls and older v2 daemons only acknowledge acceptance.
     pub async fn command(&self, request: IpcRequest) -> Result<Option<CommandOutcome>, HostError> {
         if !matches!(
@@ -174,7 +241,7 @@ impl IpcHost {
         ) {
             return Err(HostError::Invalid("Expected session command".into()));
         }
-        match self.request(request).await? {
+        match self.ipc_request(request).await? {
             IpcResponse::CommandOutcome(outcome) => Ok(Some(outcome)),
             IpcResponse::Accepted => Ok(None),
             _ => Err(HostError::Unavailable(
@@ -184,7 +251,55 @@ impl IpcHost {
     }
 }
 
+impl ExternalHost for IpcHost {
+    fn request(&self, request: ExternalRequest) -> BoxFuture<'_, Result<ExternalReply, HostError>> {
+        Box::pin(async move {
+            request.validate_selectors()?;
+            let nonce = *self
+                .external_nonce
+                .get_or_try_init(|| async {
+                    let known = self.submit_peer.lock().unwrap().nonce;
+                    if let Some(nonce) = known {
+                        return Ok::<_, HostError>(nonce);
+                    }
+                    Ok(self.daemon_status().await?.instance.unwrap().nonce)
+                })
+                .await?;
+            if self.submit_peer.lock().unwrap().nonce != Some(nonce) {
+                return Err(HostError::ProtocolMismatch(
+                    "daemon instance changed".into(),
+                ));
+            }
+            let semantic = matches!(
+                request,
+                ExternalRequest::Observe {
+                    include_image: false,
+                    ..
+                }
+            );
+            let response = self
+                .ipc_request(IpcRequest::External(ExternalIpcRequest { nonce, request }))
+                .await;
+            match response {
+                Ok(IpcResponse::External(reply))
+                    if !semantic || matches!(reply, ExternalReply::Semantic(_)) =>
+                {
+                    Ok(reply)
+                }
+                Err(e) => Err(e),
+                _ => Err(HostError::ProtocolMismatch(
+                    "Unexpected external reply".into(),
+                )),
+            }
+        })
+    }
+}
+
 impl Host for IpcHost {
+    fn external(&self) -> Option<&dyn ExternalHost> {
+        Some(self)
+    }
+
     fn status(&self) -> BoxFuture<'_, Result<ControlStatus, HostError>> {
         Box::pin(async move { Ok(self.daemon_status().await?.session) })
     }
@@ -199,7 +314,7 @@ impl Host for IpcHost {
                 Some(roi) => IpcRequest::ObserveRoi { request, roi },
                 None => IpcRequest::Observe(request),
             };
-            full_observation(self.request(req).await?)
+            full_observation(self.ipc_request(req).await?)
         })
     }
 
@@ -254,7 +369,7 @@ impl Host for IpcHost {
     ) -> BoxFuture<'_, Result<SubmissionOutcome, HostError>> {
         Box::pin(async move {
             match self
-                .request(IpcRequest::Submit {
+                .ipc_request(IpcRequest::Submit {
                     envelope,
                     update,
                     owner,
@@ -307,7 +422,7 @@ impl Host for IpcHost {
                 .await?;
             // A lost reply is uncertain. Never fall back to Submit after dispatch.
             match self
-                .request(IpcRequest::SubmitWithOptions {
+                .ipc_request(IpcRequest::SubmitWithOptions {
                     envelope,
                     update,
                     owner,
@@ -337,7 +452,7 @@ impl Host for IpcHost {
 
     fn reset_session(&self) -> BoxFuture<'_, Result<SessionResetOutcome, HostError>> {
         Box::pin(async move {
-            match self.request(IpcRequest::ResetSession).await? {
+            match self.ipc_request(IpcRequest::ResetSession).await? {
                 IpcResponse::Reset(outcome) => Ok(outcome),
                 _ => Err(HostError::Unavailable(
                     "Unexpected IPC reset response".into(),
@@ -367,5 +482,63 @@ fn full_observation(reply: IpcResponse) -> Result<HostObservation, HostError> {
         _ => Err(HostError::Unavailable(
             "Unexpected IPC observation response".into(),
         )),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{host::ClientId, mcp::Dispatcher};
+    use serde_json::json;
+
+    struct OldDaemon;
+    impl DaemonIpc for OldDaemon {
+        fn request(&self, request: IpcRequest) -> BoxFuture<'_, io::Result<IpcResponse>> {
+            Box::pin(async move {
+                match request {
+                    IpcRequest::StatusCurrent => Ok(IpcResponse::Status(serde_json::from_value(json!({
+                        "session":{"state":"ready","session_id":"old","generation_id":1,"next_seq":1,"scene_revision":0},
+                        "instance":{"pid":1,"protocol_version":2,"nonce":uuid::Uuid::nil()}
+                    })).unwrap())),
+                    IpcRequest::External(ExternalIpcRequest { request: ExternalRequest::RegisterClient, .. }) =>
+                        Err(io::ErrorKind::UnexpectedEof.into()),
+                    _ => panic!("unexpected legacy fallback: {request:?}"),
+                }
+            })
+        }
+    }
+
+    #[tokio::test]
+    async fn semantic_only_fails_closed_on_a_legacy_daemon() {
+        let host = IpcHost::new(Arc::new(OldDaemon));
+        let invalid = ExternalRequest::Observe {
+            client: ClientId(uuid::Uuid::nil()),
+            include_image: false,
+            monitor_id: Some("left".into()),
+            roi: None,
+            max_size: None,
+            since_observation_id: None,
+        };
+        assert!(matches!(
+            host.request(invalid).await,
+            Err(HostError::Invalid(_))
+        ));
+        assert!(host.external_nonce.get().is_none());
+        let dispatcher = Dispatcher::new(&host);
+        let response = dispatcher
+            .dispatch(json!({
+                "jsonrpc":"2.0","id":1,"method":"tools/call",
+                "params":{"name":"desktop_observe","arguments":{"include_image":false}}
+            }))
+            .await
+            .unwrap();
+        assert_eq!(response["error"]["code"], -32000);
+        assert!(
+            response["error"]["message"]
+                .as_str()
+                .unwrap()
+                .contains("semantic_only")
+        );
+        assert!(response.get("result").is_none());
     }
 }

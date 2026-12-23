@@ -222,7 +222,7 @@ impl Capture {
             if !guarded || image.is_ok() {
                 return image;
             }
-            tracing::debug!(error = ?image.err(), "X11 capture requires physical hide");
+            tracing::debug!("X11 capture requires physical hide");
             if let Some(image) = self.grab_hidden(conn, b, &huds)? {
                 return Ok(image);
             }

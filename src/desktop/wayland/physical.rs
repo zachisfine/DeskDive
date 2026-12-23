@@ -62,10 +62,65 @@ fn source(input: &Path, bus: &str, name: &str) -> Option<InterventionSource> {
     physical.then_some(InterventionSource::Evdev)
 }
 
+// Sysfs prints native unsigned longs most significant word first.
+struct Bitmap {
+    words: Vec<u64>,
+    width: u32,
+}
+
+impl Bitmap {
+    fn parse(text: &str, width: u32) -> io::Result<Self> {
+        let invalid = || io::Error::new(io::ErrorKind::InvalidData, "invalid evdev bitmap");
+        let mut words = Vec::new();
+        for word in text.split_whitespace().rev() {
+            if word.len() > (width / 4) as usize || !word.bytes().all(|b| b.is_ascii_hexdigit()) {
+                return Err(invalid());
+            }
+            words.push(u64::from_str_radix(word, 16).map_err(|_| invalid())?);
+        }
+        if words.is_empty() {
+            return Err(invalid());
+        }
+        Ok(Self { words, width })
+    }
+
+    fn has(&self, bit: u32) -> bool {
+        self.words
+            .get((bit / self.width) as usize)
+            .is_some_and(|word| word & (1 << (bit % self.width)) != 0)
+    }
+}
+
+// linux/input-event-codes.h
+const EV_SYN: u16 = 0;
+const EV_KEY: u16 = 1;
+const EV_REL: u16 = 2;
+const EV_ABS: u16 = 3;
+const SYN_REPORT: u16 = 0;
+const SYN_DROPPED: u16 = 3;
+const KEY_ESC: u16 = 1;
+const BTN_LEFT: u16 = 0x110;
+const BTN_RIGHT: u16 = 0x111;
+const BTN_MIDDLE: u16 = 0x112;
+const BTN_TOOL_FINGER: u32 = 0x145;
+const BTN_TOUCH: u16 = 0x14a;
+const INPUT_PROP_DIRECT: u32 = 1;
+const INPUT_PROP_BUTTONPAD: u32 = 2;
+
+fn clickpad(events: &Bitmap, keys: &Bitmap, properties: &Bitmap) -> bool {
+    events.has(EV_KEY.into())
+        && events.has(EV_ABS.into())
+        && keys.has(BTN_TOUCH.into())
+        && keys.has(BTN_LEFT.into())
+        && (keys.has(BTN_TOOL_FINGER) || properties.has(INPUT_PROP_BUTTONPAD))
+        && !properties.has(INPUT_PROP_DIRECT)
+}
+
 struct Device {
     file: File,
     group: String,
     escape: bool,
+    buttons_only: bool,
 }
 
 fn evdev(path: &Path) -> io::Result<Option<Device>> {
@@ -84,15 +139,16 @@ fn evdev(path: &Path) -> io::Result<Option<Device>> {
     if source(input, &attr("id/bustype")?, &attr("name")?).is_none() {
         return Ok(None);
     }
-    // Sysfs prints capability bitmaps most significant word first.
-    let low_bits = |name| {
-        let bits = attr(name)?;
-        u64::from_str_radix(bits.split_whitespace().next_back().unwrap_or(""), 16)
-            .map_err(io::Error::other)
+    let bitmap = |name| Bitmap::parse(&attr(name)?, libc::c_ulong::BITS);
+    let keys = bitmap("capabilities/key")?;
+    let escape = keys.has(KEY_ESC.into());
+    // Preserve relative motion and wheels on composite interfaces. Only an
+    // otherwise ineligible node needs proof of a physical clickpad.
+    let buttons_only = !escape && {
+        let rel = bitmap("capabilities/rel")?;
+        ![0, 1, 6, 8].into_iter().any(|axis| rel.has(axis))
     };
-    let escape = low_bits("capabilities/key")? & (1 << 1) != 0;
-    const POINTER_AXES: u64 = (1 << 0) | (1 << 1) | (1 << 6) | (1 << 8);
-    if !escape && low_bits("capabilities/rel")? & POINTER_AXES == 0 {
+    if buttons_only && !clickpad(&bitmap("capabilities/ev")?, &keys, &bitmap("properties")?) {
         return Ok(None);
     }
     // Composite HID interfaces share a physical port but differ in /inputN.
@@ -117,6 +173,7 @@ fn evdev(path: &Path) -> io::Result<Option<Device>> {
         file,
         group: group.to_owned(),
         escape,
+        buttons_only,
     }))
 }
 
@@ -161,7 +218,11 @@ impl Dedup {
     }
 }
 
-fn read_event(mut reader: impl Read) -> io::Result<Option<Sample>> {
+fn read_sample(
+    mut reader: impl Read,
+    buttons_only: bool,
+    motion: &mut (f64, f64),
+) -> io::Result<Option<Sample>> {
     let mut bytes = [0; size_of::<libc::input_event>()];
     if reader.read(&mut bytes)? != bytes.len() {
         return Err(io::Error::new(
@@ -187,23 +248,24 @@ fn read_event(mut reader: impl Read) -> io::Result<Option<Sample>> {
     }
     let time = Duration::new(sec as u64, usec as u32 * 1000);
     // linux/input-event-codes.h. Never pass through typed text or a trusted hit.
-    const EV_KEY: u16 = 1;
-    const EV_REL: u16 = 2;
     let kind = match (ty, code, value) {
-        (0, 3, _) => return Err(io::Error::other("evdev SYN_DROPPED")),
+        (EV_SYN, SYN_DROPPED, _) => return Err(io::Error::other("evdev SYN_DROPPED")),
         (EV_KEY, _, 2) => return Ok(None), // kernel autorepeat
-        (EV_KEY, 0x110..=0x112, 0 | 1) => InputKind::Button {
+        (EV_KEY, BTN_LEFT..=BTN_MIDDLE, 0 | 1) => InputKind::Button {
             button: match code {
-                0x110 => MouseButton::Left,
-                0x111 => MouseButton::Right,
+                BTN_LEFT => MouseButton::Left,
+                BTN_RIGHT => MouseButton::Right,
                 _ => MouseButton::Middle,
             },
             pressed: value == 1,
             on_overlay: false,
         },
+        _ if buttons_only => return Ok(None),
+        // Composite interfaces can also emit BTN_TOUCH and BTN_TOOL_*.
+        (EV_KEY, BTN_TOUCH | 0x140..=0x148 | 0x14d..=0x14f, _) => return Ok(None),
         (EV_KEY, _, 0 | 1) => InputKind::Key {
             key: match code {
-                1 => "Escape",
+                KEY_ESC => "Escape",
                 66 => "F8",
                 _ => "Key",
             }
@@ -211,14 +273,19 @@ fn read_event(mut reader: impl Read) -> io::Result<Option<Sample>> {
             pressed: value == 1,
         },
         (EV_REL, _, 0) => return Ok(None),
-        (EV_REL, 0, dx) => InputKind::Motion {
-            dx: dx.into(),
-            dy: 0.,
-        },
-        (EV_REL, 1, dy) => InputKind::Motion {
-            dx: 0.,
-            dy: dy.into(),
-        },
+        (EV_REL, 0, dx) => {
+            motion.0 += f64::from(dx);
+            return Ok(None);
+        }
+        (EV_REL, 1, dy) => {
+            motion.1 += f64::from(dy);
+            return Ok(None);
+        }
+        (EV_SYN, SYN_REPORT, _) if *motion != (0., 0.) => {
+            // SYN_REPORT timestamps the complete vector for mirrored-feed deduplication.
+            let (dx, dy) = std::mem::take(motion);
+            InputKind::Motion { dx, dy }
+        }
         (EV_REL, 6 | 8, delta) => InputKind::Scroll { delta },
         _ => return Ok(None),
     };
@@ -375,14 +442,22 @@ impl Monitor {
             };
             let file = register(device.file)?;
             let group = Arc::<str>::from(device.group);
+            let buttons_only = device.buttons_only;
             has_escape |= device.escape;
             self.active.insert(path, ino);
             self.feeds.push(
-                stream::try_unfold((file, group), |(file, group)| async move {
-                    let sample = file.async_io(Interest::READABLE, |f| read_event(f)).await?;
-                    let item = (group.clone(), file.as_raw_fd(), sample);
-                    Ok(Some((item, (file, group))))
-                })
+                stream::try_unfold(
+                    (file, group, (0., 0.)),
+                    move |(file, group, mut motion)| async move {
+                        let sample = file
+                            .async_io(Interest::READABLE, |f| {
+                                read_sample(f, buttons_only, &mut motion)
+                            })
+                            .await?;
+                        let item = (group.clone(), file.as_raw_fd(), sample);
+                        Ok(Some((item, (file, group, motion))))
+                    },
+                )
                 .boxed(),
             );
         }
@@ -458,6 +533,10 @@ pub(super) fn events() -> BoxStream<'static, Result<InputEvent, DesktopError>> {
 mod tests {
     use super::*;
 
+    fn read_event(reader: impl Read) -> io::Result<Option<Sample>> {
+        read_sample(reader, false, &mut (0., 0.))
+    }
+
     pub(super) fn record(us: u64, ty: u16, code: u16, value: i32) -> Vec<u8> {
         let mut bytes = ((us / 1_000_000) as libc::c_long).to_ne_bytes().to_vec();
         bytes.extend(((us % 1_000_000) as libc::c_long).to_ne_bytes());
@@ -482,6 +561,45 @@ mod tests {
         drop(when_enabled(|| {
             panic!("the opt-in leaked out of its scope")
         }));
+    }
+
+    #[test]
+    fn sysfs_bitmaps_follow_the_abi_and_reject_invalid_words() {
+        for (width, raw) in [
+            (32, "420 0 10000 0 0 0 0 0 0 0 2\n"),
+            (64, "420\t10000 0 0 0 2\n"),
+        ] {
+            let keys = Bitmap::parse(raw, width).unwrap();
+            for bit in [1, 0x110, 0x145, 0x14a] {
+                assert!(keys.has(bit));
+            }
+            for bit in [0, 0x111, 0x146, 0x300] {
+                assert!(!keys.has(bit));
+            }
+            for bad in ["", "  ", "xyz 2", "1 +2", "2 0x1", "10000000000000000"] {
+                assert!(Bitmap::parse(bad, width).is_err());
+            }
+        }
+        assert!(Bitmap::parse("100000000 2", 32).is_err());
+        assert!(Bitmap::parse("100000000 2", 64).unwrap().has(96));
+    }
+
+    #[test]
+    fn absolute_buttons_require_a_non_direct_clickpad() {
+        let pad = |ev, keys, props| {
+            let map = |s| Bitmap::parse(s, 64).unwrap();
+            clickpad(&map(ev), &map(keys), &map(props))
+        };
+        let finger = "420 10000 0 0 0 0";
+        let touch = "400 10000 0 0 0 0";
+        assert!(pad("b", finger, "0"));
+        assert!(pad("b", touch, "4"));
+        assert!(!pad("b", finger, "6")); // direct input
+        assert!(!pad("9", finger, "4")); // no EV_KEY
+        assert!(!pad("3", finger, "4")); // no EV_ABS
+        assert!(!pad("b", touch, "0"));
+        assert!(!pad("b", "20 10000 0 0 0 0", "4")); // no touch
+        assert!(!pad("b", "420 0 0 0 0 0", "4")); // no left button
     }
 
     #[test]
@@ -546,14 +664,25 @@ mod tests {
     #[test]
     fn identical_motion_on_one_feed_is_real_but_a_mirrored_sample_is_not() {
         let mut mouse = Dedup::default();
-        let dx = || {
-            read_event(record(100, 2, 0, -1).as_slice())
+        let report = || {
+            let mut motion = (0., 0.);
+            for (code, delta) in [(0, -1), (1, 2)] {
+                assert!(
+                    read_sample(record(100, 2, code, delta).as_slice(), false, &mut motion)
+                        .unwrap()
+                        .is_none()
+                );
+            }
+            let sample = read_sample(record(100, 0, 0, 0).as_slice(), false, &mut motion)
                 .unwrap()
-                .unwrap()
+                .unwrap();
+            assert_eq!(sample.event.kind, InputKind::Motion { dx: -1., dy: 2. });
+            assert_eq!(motion, (0., 0.));
+            sample
         };
-        assert!(mouse.accept(4, dx()).is_some());
-        assert!(mouse.accept(5, dx()).is_none());
-        assert!(mouse.accept(4, dx()).is_some());
+        assert!(mouse.accept(4, report()).is_some());
+        assert!(mouse.accept(5, report()).is_none());
+        assert!(mouse.accept(4, report()).is_some());
     }
 
     #[test]
@@ -585,10 +714,29 @@ mod tests {
                 on_overlay: false
             })
         );
-        assert_eq!(kind(2, 0, -4), Some(InputKind::Motion { dx: -4., dy: 0. }));
-        assert_eq!(kind(2, 1, 6), Some(InputKind::Motion { dx: 0., dy: 6. }));
+        assert_eq!(kind(2, 0, -4), None);
+        assert_eq!(kind(2, 1, 6), None);
         assert_eq!(kind(2, 8, -1), Some(InputKind::Scroll { delta: -1 }));
         assert_eq!(kind(0, 0, 0), None);
+    }
+
+    #[test]
+    fn pure_ev_abs_multitouch_touchpad_is_ignored() {
+        const EV_ABS: u16 = 3;
+        let mut bytes = Vec::new();
+        for (slot, x) in [(0, 120), (1, 360)] {
+            bytes.extend(record(100, EV_ABS, 0x2f, slot)); // ABS_MT_SLOT
+            bytes.extend(record(100, EV_ABS, 0x39, 10 + slot)); // ABS_MT_TRACKING_ID
+            bytes.extend(record(100, EV_ABS, 0x35, x)); // ABS_MT_POSITION_X
+            bytes.extend(record(100, EV_ABS, 0x36, 80)); // ABS_MT_POSITION_Y
+        }
+        // ABS_X and ABS_Y share their numeric codes with REL_X and REL_Y.
+        bytes.extend(record(100, EV_ABS, 0, 120));
+        bytes.extend(record(100, EV_ABS, 1, 80));
+        let mut input = bytes.as_slice();
+        while !input.is_empty() {
+            assert!(read_event(&mut input).unwrap().is_none());
+        }
     }
 
     #[test]
@@ -615,27 +763,28 @@ mod tests {
         File::create(dir.path().join("event1")).unwrap();
         File::create(dir.path().join("mouse0")).unwrap();
 
-        let opened = probe_in(dir.path(), |path| {
-            let name = path.file_name().unwrap().to_str().unwrap();
+        let open = |path: &Path| {
             let file = File::open(path)?;
-            Ok(Some(Device {
-                file,
-                group: name.into(),
-                escape: name == "event0",
+            Ok(Some(if path.ends_with("event0") {
+                Device {
+                    file,
+                    group: "keyboard".into(),
+                    escape: true,
+                    buttons_only: false,
+                }
+            } else {
+                Device {
+                    file,
+                    group: "clickpad".into(),
+                    escape: false,
+                    buttons_only: true,
+                }
             }))
-        })
-        .unwrap();
-        assert_eq!(opened, 2);
+        };
+        assert_eq!(probe_in(dir.path(), open).unwrap(), 2);
 
-        let no_escape = probe_in(dir.path(), |path| {
-            let file = File::open(path)?;
-            Ok(Some(Device {
-                file,
-                group: "mouse".into(),
-                escape: false,
-            }))
-        })
-        .unwrap_err();
+        fs::remove_file(dir.path().join("event0")).unwrap();
+        let no_escape = probe_in(dir.path(), open).unwrap_err();
         assert!(
             no_escape
                 .to_string()

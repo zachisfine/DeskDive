@@ -1,10 +1,10 @@
 //! Host-specific DeskDive MCP registration.
-use serde_json::{Value, json};
-use std::{
-    fs, io,
-    io::Write,
-    path::{Path, PathBuf},
-};
+pub mod descriptor;
+#[cfg(test)]
+mod tests;
+
+use serde_json::{Map, Value, json};
+use std::{fs, io, io::Write, path::Path};
 use toml_edit::{DocumentMut, Item, Table};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, clap::ValueEnum)]
@@ -30,36 +30,6 @@ pub enum ConnectOutcome {
     AlreadyDisconnected,
 }
 
-impl HostKind {
-    pub fn default_path(self) -> io::Result<PathBuf> {
-        self.config_path(None)
-    }
-
-    /// Resolve the config file: an explicit override wins, else the host default.
-    fn config_path(self, host_config: Option<&Path>) -> io::Result<PathBuf> {
-        let home = std::env::home_dir();
-        let rel = match self {
-            Self::GithubCopilot => {
-                return copilot_config_path(
-                    host_config,
-                    std::env::var_os("COPILOT_HOME").as_deref(),
-                    home.as_deref(),
-                );
-            }
-            Self::ClaudeCode => ".claude.json",
-            Self::Codex => ".codex/config.toml",
-            Self::OpenCode => ".config/opencode/opencode.json",
-            Self::Cursor => ".cursor/mcp.json",
-            Self::Antigravity => ".gemini/config/mcp_config.json",
-        };
-        match host_config {
-            Some(p) => Ok(p.to_owned()),
-            None => Ok(home
-                .ok_or_else(|| io::Error::other("home directory unavailable"))?
-                .join(rel)),
-        }
-    }
-}
 pub fn connect(
     host: HostKind,
     binary_path: &Path,
@@ -84,24 +54,7 @@ fn update(host: HostKind, binary: Option<&str>, path: Option<&Path>) -> io::Resu
         Err(e) if e.kind() == io::ErrorKind::NotFound => None,
         Err(e) => return Err(e),
     };
-    let next = match host {
-        HostKind::Codex => edit_toml(original.as_deref().unwrap_or(""), binary)?,
-        HostKind::OpenCode => edit_opencode_json(original.as_deref().unwrap_or("{}"), binary)?,
-        HostKind::ClaudeCode | HostKind::Cursor | HostKind::Antigravity => edit_json(
-            original.as_deref().unwrap_or("{}"),
-            "mcpServers",
-            binary,
-            standard_entry,
-            is_managed_standard,
-        )?,
-        HostKind::GithubCopilot => edit_json(
-            original.as_deref().unwrap_or("{}"),
-            "mcpServers",
-            binary,
-            copilot_entry,
-            is_managed_copilot,
-        )?,
-    };
+    let next = descriptor::edit(host, original.as_deref(), binary)?;
     let Some(next) = next else {
         return Ok(if binary.is_some() {
             ConnectOutcome::AlreadyConnected
@@ -157,10 +110,6 @@ fn is_managed_standard(entry: &Value) -> bool {
     })
 }
 
-fn standard_entry(command: &str) -> Value {
-    json!({"command":command,"args":["mcp"]})
-}
-
 fn copilot_entry(command: &str) -> Value {
     json!({"type":"local","command":command,"args":["mcp"],"tools":["*"]})
 }
@@ -184,7 +133,7 @@ fn copilot_config_path(
     host_config: Option<&Path>,
     copilot_home: Option<&std::ffi::OsStr>,
     home: Option<&Path>,
-) -> io::Result<PathBuf> {
+) -> io::Result<std::path::PathBuf> {
     if let Some(p) = host_config {
         return Ok(p.to_owned());
     }
@@ -234,13 +183,43 @@ fn is_managed_toml(item: &Item) -> bool {
 
 fn edit_json(
     raw: &str,
-    key: &str,
+    binary: Option<&str>,
+    edit: fn(&mut Map<String, Value>, Option<&str>) -> io::Result<bool>,
+) -> io::Result<Option<String>> {
+    let without_bom = raw.strip_prefix('\u{feff}');
+    let mut root: Value = serde_json::from_str(without_bom.unwrap_or(raw))?;
+    let map = root.as_object_mut().ok_or(io::ErrorKind::InvalidData)?;
+    if !edit(map, binary)? {
+        return Ok(None);
+    }
+    let mut next = serde_json::to_string_pretty(&root)?;
+    if without_bom.is_some() {
+        next.insert(0, '\u{feff}');
+    }
+    next.push('\n');
+    Ok(Some(next))
+}
+
+fn edit_standard_json(map: &mut Map<String, Value>, binary: Option<&str>) -> io::Result<bool> {
+    edit_mcp_servers(
+        map,
+        binary,
+        |command| json!({"command":command,"args":["mcp"]}),
+        is_managed_standard,
+    )
+}
+
+fn edit_copilot_json(map: &mut Map<String, Value>, binary: Option<&str>) -> io::Result<bool> {
+    edit_mcp_servers(map, binary, copilot_entry, is_managed_copilot)
+}
+
+fn edit_mcp_servers(
+    map: &mut Map<String, Value>,
     binary: Option<&str>,
     entry: fn(&str) -> Value,
     managed: fn(&Value) -> bool,
-) -> io::Result<Option<String>> {
-    let mut root: Value = serde_json::from_str(raw)?;
-    let map = root.as_object_mut().ok_or(io::ErrorKind::InvalidData)?;
+) -> io::Result<bool> {
+    let key = "mcpServers";
     if let Some(command) = binary {
         let servers = map
             .entry(key)
@@ -248,27 +227,25 @@ fn edit_json(
             .as_object_mut()
             .ok_or(io::ErrorKind::InvalidData)?;
         if servers.contains_key("deskdive") {
-            return Ok(None);
+            return Ok(false);
         }
         servers.insert("deskdive".into(), entry(command));
     } else {
         let Some(servers) = map.get_mut(key).and_then(Value::as_object_mut) else {
-            return Ok(None);
+            return Ok(false);
         };
         if !servers.get("deskdive").is_some_and(managed) {
-            return Ok(None);
+            return Ok(false);
         }
         servers.remove("deskdive");
         if servers.is_empty() {
             map.remove(key);
         }
     }
-    Ok(Some(serde_json::to_string_pretty(&root)? + "\n"))
+    Ok(true)
 }
 
-fn edit_opencode_json(raw: &str, binary: Option<&str>) -> io::Result<Option<String>> {
-    let mut root: Value = serde_json::from_str(raw)?;
-    let map = root.as_object_mut().ok_or(io::ErrorKind::InvalidData)?;
+fn edit_opencode_json(map: &mut Map<String, Value>, binary: Option<&str>) -> io::Result<bool> {
     if let Some(command) = binary {
         let mcp = map
             .entry("mcp")
@@ -281,7 +258,7 @@ fn edit_opencode_json(raw: &str, binary: Option<&str>) -> io::Result<Option<Stri
             .as_object_mut()
             .ok_or(io::ErrorKind::InvalidData)?;
         if servers.contains_key("deskdive") {
-            return Ok(None);
+            return Ok(false);
         }
         servers.insert(
             "deskdive".into(),
@@ -289,13 +266,13 @@ fn edit_opencode_json(raw: &str, binary: Option<&str>) -> io::Result<Option<Stri
         );
     } else {
         let Some(mcp) = map.get_mut("mcp").and_then(Value::as_object_mut) else {
-            return Ok(None);
+            return Ok(false);
         };
         let Some(servers) = mcp.get_mut("servers").and_then(Value::as_object_mut) else {
-            return Ok(None);
+            return Ok(false);
         };
         if !servers.get("deskdive").is_some_and(is_managed_opencode) {
-            return Ok(None);
+            return Ok(false);
         }
         servers.remove("deskdive");
         if servers.is_empty() {
@@ -305,7 +282,7 @@ fn edit_opencode_json(raw: &str, binary: Option<&str>) -> io::Result<Option<Stri
             map.remove("mcp");
         }
     }
-    Ok(Some(serde_json::to_string_pretty(&root)? + "\n"))
+    Ok(true)
 }
 
 fn edit_toml(raw: &str, binary: Option<&str>) -> io::Result<Option<String>> {
@@ -338,119 +315,4 @@ fn edit_toml(raw: &str, binary: Option<&str>) -> io::Result<Option<String>> {
         }
     }
     Ok(Some(doc.to_string()))
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-    use std::ffi::OsStr;
-
-    fn exe() -> String {
-        std::env::current_exe()
-            .unwrap()
-            .to_str()
-            .unwrap()
-            .to_owned()
-    }
-
-    fn abs(name: &str) -> PathBuf {
-        std::env::temp_dir().join(name)
-    }
-
-    #[test]
-    fn copilot_path_precedence_and_defaults() {
-        let home = abs("h");
-        let cfg = abs("x").join("c.json");
-        let ch = abs("ch");
-        let default = home.join(".copilot/mcp-config.json");
-        let p = |c: Option<&Path>, e: Option<&OsStr>| copilot_config_path(c, e, Some(&home));
-        assert_eq!(p(None, None).unwrap(), default);
-        assert_eq!(
-            p(None, Some(ch.as_os_str())).unwrap(),
-            ch.join("mcp-config.json")
-        );
-        assert_eq!(p(Some(&cfg), Some(ch.as_os_str())).unwrap(), cfg);
-        assert_eq!(p(Some(&cfg), Some(OsStr::new("rel"))).unwrap(), cfg);
-        for blank in ["", "  \t"] {
-            assert_eq!(p(None, Some(OsStr::new(blank))).unwrap(), default);
-        }
-    }
-
-    #[test]
-    fn copilot_host_clap_names() {
-        use clap::ValueEnum;
-        let v = HostKind::GithubCopilot.to_possible_value().unwrap();
-        assert_eq!(v.get_name(), "github-copilot");
-        assert!(v.matches("copilot", false));
-    }
-
-    #[cfg(unix)]
-    #[test]
-    fn copilot_non_utf8_home_is_not_unset() {
-        use std::os::unix::ffi::OsStrExt;
-        let home = abs("h");
-        let abs_bad = OsStr::from_bytes(b"/tmp/\xff");
-        assert_eq!(
-            copilot_config_path(None, Some(abs_bad), Some(&home)).unwrap(),
-            Path::new(abs_bad).join("mcp-config.json")
-        );
-        let rel_bad = OsStr::from_bytes(b"rel\xff");
-        assert!(copilot_config_path(None, Some(rel_bad), Some(&home)).is_err());
-    }
-
-    #[test]
-    fn copilot_path_rejects_relative_home_and_missing_home() {
-        let home = abs("h");
-        let err = copilot_config_path(None, Some(OsStr::new("rel/dir")), Some(&home)).unwrap_err();
-        assert_eq!(err.kind(), io::ErrorKind::InvalidInput);
-        assert!(copilot_config_path(None, None, None).is_err());
-    }
-
-    #[test]
-    fn copilot_entry_has_exact_four_fields_and_is_managed() {
-        let e = copilot_entry(&exe());
-        assert_eq!(
-            e,
-            json!({"type":"local","command":exe(),"args":["mcp"],"tools":["*"]})
-        );
-        assert!(is_managed_copilot(&e));
-    }
-
-    #[test]
-    fn copilot_managed_check_is_exact() {
-        let base = copilot_entry(&exe());
-        let mut v = base.clone();
-        v["tools"] = json!(["read"]);
-        assert!(!is_managed_copilot(&v));
-        let mut v = base.clone();
-        v["env"] = json!({"A":"b"});
-        assert!(!is_managed_copilot(&v));
-        let mut v = base.clone();
-        v["args"] = json!(["mcp", "--x"]);
-        assert!(!is_managed_copilot(&v));
-        let mut v = base.clone();
-        v["type"] = json!("http");
-        assert!(!is_managed_copilot(&v));
-        let mut v = base.clone();
-        v["command"] = json!("deskdive");
-        assert!(!is_managed_copilot(&v));
-        let mut v = base.clone();
-        v["command"] = json!(abs("other-exe").to_str().unwrap());
-        assert!(!is_managed_copilot(&v));
-        let mut v = base.clone();
-        let other_dir =
-            abs("elsewhere").join(std::env::current_exe().unwrap().file_name().unwrap());
-        v["command"] = json!(other_dir.to_str().unwrap());
-        assert!(!is_managed_copilot(&v));
-        let mut v = base.clone();
-        v["tools"] = json!(["*", "x"]);
-        assert!(!is_managed_copilot(&v));
-        let mut v = base;
-        v.as_object_mut().unwrap().remove("type");
-        assert!(!is_managed_copilot(&v));
-        // the two-field standard entry is not a Copilot entry
-        assert!(!is_managed_copilot(
-            &json!({"command":exe(),"args":["mcp"]})
-        ));
-    }
 }

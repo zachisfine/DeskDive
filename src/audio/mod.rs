@@ -108,6 +108,10 @@ pub trait AudioBackend: Send + Sync {
     fn playback_position(&self) -> Option<PlaybackPosition> {
         None
     }
+    /// Capability at route binding, before any output has been queued.
+    fn playback_precision(&self) -> PlaybackPrecision {
+        PlaybackPrecision::Unknown
+    }
     /// Called before flushing the device, while its position is still valid.
     fn interrupted(&self, _heard_prefix: PlaybackPosition) {}
     /// Discard both queued and currently playing samples on interruption.

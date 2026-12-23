@@ -8,22 +8,20 @@ use std::{
     path::{Path, PathBuf},
     process::Stdio,
     ptr::{null, null_mut},
-    sync::{
-        Arc,
-        atomic::{AtomicBool, Ordering},
-    },
 };
 
 use tokio::{process::Command, sync::OnceCell};
+use tokio_util::sync::CancellationToken;
 use windows_sys::Win32::UI::WindowsAndMessaging::SW_SHOWNORMAL;
 
 use super::{
     DesktopError,
     win32_plan::{
         AppTarget, StartApp, app_target, executable, installed_browser, resolve_start_app,
-        start_path,
+        shell_worker, start_path, web_url,
     },
 };
+use crate::control::DispatchDisposition;
 
 pub(super) struct Launcher {
     search: Vec<PathBuf>,
@@ -34,6 +32,18 @@ pub(super) struct Launcher {
 enum Destination {
     File(PathBuf),
     Start(String),
+    Url(String),
+}
+
+pub(super) async fn dispatch_url(
+    url: &str,
+    cancel: CancellationToken,
+) -> Result<DispatchDisposition, DesktopError> {
+    let url = web_url(url)?;
+    shell_worker(cancel, move |ready| {
+        shell_execute(Destination::Url(url), ready)
+    })
+    .await
 }
 
 impl Launcher {
@@ -99,27 +109,16 @@ impl Launcher {
                     }
                 }
             };
-        // Shell extensions and DDE can block. Do not leave a queued launch
-        // behind if the controller cancelled while waiting for a worker.
-        struct CancelOnDrop(Arc<AtomicBool>);
-        impl Drop for CancelOnDrop {
-            fn drop(&mut self) {
-                self.0.store(true, Ordering::Release);
-            }
+        match shell_worker(CancellationToken::new(), move |ready| {
+            shell_execute(destination, ready)
+        })
+        .await?
+        {
+            DispatchDisposition::Dispatched => Ok(()),
+            _ => Err(DesktopError::Backend(
+                "Windows application launch uncertain".into(),
+            )),
         }
-        let cancelled = Arc::new(AtomicBool::new(false));
-        let _guard = CancelOnDrop(cancelled.clone());
-        let (tx, rx) = tokio::sync::oneshot::channel();
-        tokio::task::spawn_blocking(move || {
-            if !tx.is_closed() && !cancelled.load(Ordering::Acquire) {
-                let _ = tx.send(shell_execute(destination, &cancelled));
-            }
-        });
-        rx.await
-            .map_err(|error| DesktopError::Backend(error.to_string()))?
-            .map_err(|error| {
-                DesktopError::Backend(format!("Windows application launch failed: {error}"))
-            })
     }
 }
 
@@ -183,7 +182,7 @@ fn app_path(exe: &str) -> Option<PathBuf> {
     None
 }
 
-fn shell_execute(destination: Destination, cancelled: &AtomicBool) -> io::Result<()> {
+fn shell_execute(destination: Destination, ready: &dyn Fn() -> bool) -> io::Result<()> {
     const COINIT_APARTMENTTHREADED: u32 = 2;
     const SEE_MASK_NOASYNC: u32 = 0x100;
     const SEE_MASK_FLAG_NO_UI: u32 = 0x400;
@@ -199,11 +198,8 @@ fn shell_execute(destination: Destination, cancelled: &AtomicBool) -> io::Result
         ..Default::default()
     };
     let name = match destination {
-        Destination::File(path) => {
-            let name = wide(path);
-            info.file = name.as_ptr();
-            name
-        }
+        Destination::File(path) => wide(path),
+        Destination::Url(url) => wide(url),
         Destination::Start(id) => {
             let name = wide(id);
             info.mask |= SEE_MASK_INVOKEIDLIST;
@@ -218,7 +214,10 @@ fn shell_execute(destination: Destination, cancelled: &AtomicBool) -> io::Result
             name
         }
     };
-    if cancelled.load(Ordering::Acquire) {
+    if info.item.is_null() {
+        info.file = name.as_ptr();
+    }
+    if !ready() {
         unsafe {
             CoTaskMemFree(info.item);
             CoUninitialize();
@@ -320,7 +319,7 @@ mod tests {
     fn shell_reports_failed_activation_for_a_missing_executable() {
         let dir = tempfile::tempdir().unwrap();
         let missing = dir.path().join("Missing Application.exe");
-        let error = shell_execute(Destination::File(missing), &AtomicBool::new(false)).unwrap_err();
+        let error = shell_execute(Destination::File(missing), &|| true).unwrap_err();
         assert!(error.raw_os_error().is_some(), "{error}");
     }
 }

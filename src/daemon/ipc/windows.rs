@@ -50,19 +50,28 @@ unsafe extern "system" {
     fn EqualSid(first: *mut c_void, second: *mut c_void) -> i32;
 }
 
-fn with_user_sid<T>(f: impl FnOnce(*mut c_void) -> io::Result<T>) -> io::Result<T> {
+pub(crate) fn with_user_sid<T>(f: impl FnOnce(*mut c_void) -> io::Result<T>) -> io::Result<T> {
     const TOKEN_USER: i32 = 1;
+    with_token_sid(TOKEN_USER, f)
+}
+
+fn with_token_owner_sid<T>(f: impl FnOnce(*mut c_void) -> io::Result<T>) -> io::Result<T> {
+    const TOKEN_OWNER: i32 = 4;
+    with_token_sid(TOKEN_OWNER, f)
+}
+
+fn with_token_sid<T>(class: i32, f: impl FnOnce(*mut c_void) -> io::Result<T>) -> io::Result<T> {
     // GetCurrentProcessToken() is an inline SDK pseudo-handle.
     const PROCESS_TOKEN: HANDLE = -4isize as HANDLE;
-    // TOKEN_USER begins with the SID pointer and is followed by its SID
-    // (SECURITY_MAX_SID_SIZE = 68). Use pointer-aligned storage.
+    // TOKEN_USER and TOKEN_OWNER both start with a PSID. Reserve space for
+    // the larger TOKEN_USER header and its SID (SECURITY_MAX_SID_SIZE = 68).
     let mut data = [0usize; 2 + 68usize.div_ceil(size_of::<usize>())];
     let mut used = 0;
     // SAFETY: The aligned buffer covers both fields and remains live through f.
     unsafe {
         if GetTokenInformation(
             PROCESS_TOKEN,
-            TOKEN_USER,
+            class,
             data.as_mut_ptr().cast(),
             size_of_val(&data) as u32,
             &mut used,
@@ -74,7 +83,7 @@ fn with_user_sid<T>(f: impl FnOnce(*mut c_void) -> io::Result<T>) -> io::Result<
     }
 }
 
-pub(super) fn user_sid() -> io::Result<String> {
+pub(crate) fn user_sid() -> io::Result<String> {
     with_user_sid(|sid| {
         let mut text = null_mut();
         // SAFETY: sid is valid for this call. Win32 allocates a NUL-terminated
@@ -117,14 +126,17 @@ fn create(endpoint: &Path, sddl: &str, first: bool) -> io::Result<NamedPipeServe
     }
 }
 
-pub(super) struct Listener {
+pub(crate) struct Listener {
     endpoint: PathBuf,
     sddl: String,
     next: NamedPipeServer,
 }
 
 impl Listener {
-    pub(super) fn bind(endpoint: PathBuf, _: &InstanceMetadata) -> io::Result<Self> {
+    pub(crate) fn bind(endpoint: PathBuf, _: &InstanceMetadata) -> io::Result<Self> {
+        if !endpoint.starts_with(r"\\.\pipe") {
+            return Err(io::ErrorKind::InvalidInput.into());
+        }
         let user = user_sid()?;
         let sddl = format!("O:{user}D:P(A;;GA;;;{user})\0");
         let next = create(&endpoint, &sddl, true)?;
@@ -135,10 +147,25 @@ impl Listener {
         })
     }
 
-    pub(super) async fn accept(&mut self) -> io::Result<NamedPipeServer> {
+    pub(crate) async fn accept(&mut self) -> io::Result<NamedPipeServer> {
         self.next.connect().await?;
         let next = create(&self.endpoint, &self.sddl, false)?;
         Ok(std::mem::replace(&mut self.next, next))
+    }
+
+    // ipc re-exports Listener but keeps its transport module private.
+    pub(crate) fn with_user_sid<T>(f: impl FnOnce(*mut c_void) -> io::Result<T>) -> io::Result<T> {
+        with_user_sid(f)
+    }
+
+    pub(crate) fn with_token_owner_sid<T>(
+        f: impl FnOnce(*mut c_void) -> io::Result<T>,
+    ) -> io::Result<T> {
+        with_token_owner_sid(f)
+    }
+
+    pub(crate) fn user_sid() -> io::Result<String> {
+        user_sid()
     }
 }
 

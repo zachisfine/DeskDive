@@ -1,82 +1,92 @@
 # Architecture and Extension Guide
 
-DeskDive `v0.4.2` organizes the codebase into clear, decoupled layers so new models, desktop environments, and agent integrations plug into existing interfaces instead of patching across unrelated modules.
+DeskDive `v0.5.0` organizes the codebase into decoupled layers with unified execution lineage, explicit capability negotiation, and strict isolation between clean observations, human supervision, and external adapters.
 
 ## System overview
 
 ```mermaid
 flowchart TB
-  subgraph L1["1. Entry Points"]
+  subgraph E["1. Entry Points"]
     UI["deskdive ui\n(Wizard + 4-view TUI)"]
-    CLI["18 CLI commands\n(--json)"]
-    MCP["deskdive mcp / connect\n(Claude Code, Codex, OpenCode, Cursor)"]
-    ACP["Local ACP uplinks\n(qwen, gemini, codex-acp, claude-agent-acp)"]
-    HUD["Native HUD & Tray\n(Pill, Companion, Confirm cards)"]
+    CLI["CLI commands\n(incl. events --jsonl, --json)"]
+    MCP["deskdive mcp / connect\n(Persistent client registration)"]
+    ACP["Local ACP uplinks\n(deprecated; frozen for removal)"]
+    HUD["Native HUD & Tray\n(Pill, Companion, Confirm, AnnotationLayer)"]
   end
 
-  subgraph L2["2. Resident Daemon & Local Control"]
+  subgraph C["2. Resident Daemon, Host & Policy"]
     IPC["Local IPC v2\n(0700 Unix socket / SID-locked Named Pipe)"]
+    HOST["ExternalHost & ExternalTurn\n(Idempotency, ObservationViewport, priority Release)"]
     CLAIM["Single-writer DesktopClaim\n(runtime.lock)"]
-    OWNER["Owner / Authority / Gate / Motion\n(Takeover pause, Confirm, Calm 300 ms)"]
+    OWNER["Owner / Authority / PolicyGate / Motion\n(Execution lineage, Bounded Hold, Soft Preemption)"]
+    EV["SessionEventStream\n(Schema 1, default off)"]
   end
 
-  subgraph L3["3. Five-Role Inference Catalog"]
+  subgraph M["3. Five-Role Inference & Session Context"]
+    CTX["SessionContext\n(Append-only prompt epochs, handover projections)"]
     CAT["Catalog & RoutePlan\n(version = 1 TOML, 0600 credentials)"]
-    ROLES["Speech | Brain (required) | Decide | Motor | Verify"]
-    EX["Bounded HTTP & Realtime WebSocket exchanges"]
+    EX["Bounded HTTP & Realtime WebSocket\n(FrameDelivery barrier, VoiceOutput)"]
   end
 
-  subgraph L4["4. Four Unified Desktop Backends"]
-    X11["Linux X11\n(MIT-SHM, XTest, XI2)"]
+  subgraph S["4. Surfaces & Supervised Helpers"]
+    X11["Linux X11\n(MIT-SHM, XTest, XI2, AT-SPI2)"]
     WL["Linux Wayland\n(ScreenShot2 / Portal, layer-shell)"]
-    MAC["macOS\n(ScreenCaptureKit, CGEvent, AppKit)"]
-    WIN["Windows\n(Win32, layered HUD, tray recovery)"]
+    MAC["macOS\n(ScreenCaptureKit, CGEvent, AX worker, AppKit)"]
+    WIN["Windows\n(Win32, UIA Job Object helper, DWM, ShellExecuteExW)"]
+    EXT["ExternalSurface\n(Fixed gestures, RGB3/I420/JPEG/REPT)"]
+    TAP["Frame Tap & Recording\n(Default off, clean-only, revocable)"]
   end
 
-  L1 --> IPC
-  IPC --> CLAIM --> OWNER
-  OWNER --> CAT --> ROLES --> EX
-  OWNER --> L4
+  E --> IPC --> HOST --> CLAIM --> OWNER
+  OWNER --> EV
+  OWNER --> CTX --> CAT --> EX
+  OWNER --> S
   HUD --> OWNER
 ```
 
-## Module structure
-
-In `v0.3`, a single interactive loop mixed display calls, model turns, overlays, and terminal output. Adding Wayland, Windows HiDPI, macOS `ScreenCaptureKit`, a resident daemon, and a terminal console onto that loop would have tightly coupled platform fixes across unrelated files.
-
-`v0.4.2` separates responsibilities into explicit contracts:
+## Core architectural boundaries
 
 1. **Entry points (`src/cli/`, `src/tui/`, `src/mcp.rs`, `src/connect/`, `src/overlay/`, `src/tray/`)**
-   All user-facing surfaces talk to the same daemon IPC or direct control interfaces. The TUI never duplicates safety logic, and `deskdive connect` edits only DeskDive's own MCP entry inside supported host configurations.
-2. **Resident daemon and local IPC (`src/daemon/`, `src/host/`)**
-   A single background process owns active desktop sessions under an exclusive lock (`DesktopClaim`). Local IPC runs over a `0700` Unix domain socket (falling back cleanly to `$XDG_RUNTIME_DIR` or `/tmp/deskdive-<uid>-<hash>` when `$HOME` exceeds `SUN_LEN`) or a current-SID-restricted Windows Named Pipe. Attached callers negotiate optional `desktop_act` submission options (`post_action`, `return_observation`) while keeping unknown older peers rejected and preserving grants across disconnects. Local ACP agent jobs (`src/daemon/acp.rs`, `src/daemon/uplink.rs`) run through this same layer so approval prompts reach the native desktop card.
-3. **Single-writer control and safety gate (`src/control/`)**
-   `Owner`, `Authority`, `Gate`, and `Motion` enforce execution modes (`standard`, `step_confirm`, `dry_run`, `guide`), input provenance (`Physical`, `Synthetic`, `ExternalInjected`), instant stop, repeat guards, review-time pause causes, Hold-F8 conversational pointing (derived view only, zero mutation of clean source frames), and the `Calm` `300 ms` pre-click guard. External MCP calls and synthetic inputs cannot approve `Confirm` or ACP approval cards; external injected input can interrupt only when explicitly opted in.
-4. **Five-role inference router (`src/models/`, `src/config/`)**
-   `Catalog` resolves provider definitions and role bindings from `deskdive.toml` (`version = 1`) into a unified `RoutePlan` across bounded HTTP and realtime WebSocket exchanges (`src/models/exchange/`). Public HTTP headers travel on HTTP model and transcription requests only (never on proxy handshakes or WebSocket upgrades), transcription language hints stay scoped to Speech requests, and generic endpoints never silently substitute stale default model IDs.
-5. **Four unified desktop backends (`src/desktop/`)**
-   `driver.rs` defines the shared capture, input, monitor, and window contract implemented by `x11/`, `wayland.rs` + `kwin.rs`, `macos/`, and `win32/`. Clean source observations stay isolated from operator recordings (`src/recording/`), Still Export (`src/screenshots.rs`), and optional Windows passive-annotation sharing (trusted HUD layers always remain excluded). Still Export is off by default. Setting `[screenshots] dir` enables the Brain’s `save_screenshot` tool in `standard` and `step_confirm` for one clean frame per turn. Each save shows a local notice and requires individual approval in `step_confirm`. Each backend reports supported capabilities explicitly; native Wayland remains capture-only without physical input actuation or trusted confirmation cards.
-6. **Private state and telemetry (`src/config/memory.rs`, `src/telemetry/`)**
-   Secrets stay in the environment or owner-only credential store (`0600`), standalone `run --dev` diagnostics write redacted metadata to `stderr` only, memory rejects secret-like lines and saved still paths/bytes, and token/latency ledgers power `deskdive usage` and `deskdive history`.
+   All human and agent surfaces route through the same host and daemon contracts. `deskdive connect` uses a compiled host descriptor table with shared leading UTF-8 BOM handling and atomic replacement (preserving BOM bytes on edited files). `src/overlay/` separates `AnnotationLayer` (retained bounds across repaints and monitor switches, normalized rectangles, optional hover-clear, `PointerHint` rings) and independent HUD monitor selection (`[ui] hud_monitor` / `--hud-monitor`) from control authority. Guide mode renders annotations with zero desktop execution.
+
+2. **Resident daemon, external host, and idempotency (`src/daemon/`, `src/host/`)**
+   A single background process owns the active desktop session under `DesktopClaim` (`runtime.lock`). Local IPC v2 runs over a `0700` Unix domain socket (with `$XDG_RUNTIME_DIR` or `/tmp/deskdive-<uid>-<hash>` fallback when `$HOME` exceeds `SUN_LEN`) or a current-SID-restricted Windows Named Pipe. `ExternalHost` separates explicit persistent client registration (`RegisterClient` / `RetireClient`) from short-lived IPC requests, coordinates `ExternalTurn` lifecycles, preserves canonical mutation idempotency (`GetResult`), exposes `HostCapabilities` (including `SurfaceCapabilities` and `semantic_only`), and issues priority scoped `Release` / `ReleaseAll` without queueing behind an active Hold.
+
+3. **Unified execution lineage, policy, and control (`src/control/`)**
+   `Owner`, `Authority`, `PolicyGate`, and `Motion` track every step from `ProposalOrigin` and `StepRef` through `EvidenceRefs` (`EntryEvidenceRef` closed enums) and a 5-state `DispatchDisposition` (`not_dispatched`, `already_satisfied`, `dispatched`, `partial`, `uncertain`) separate from adapter receipt, application settlement, and post-action verification.
+   - `PolicyGate` evaluates `[policy]` rules (plus optional supervised `[policy.external]` evaluator) and `require_verified_non_protected_entry` precedence before actuation while leaving cleanup and key release unblocked.
+   - `Bounded Hold` (`Reserved -> Pressing -> Held -> Releasing -> Released / ReleasePending`) limits held input duration (`[control] max_hold_ms`, default `250`, hard max `1000`) and guarantees unconditional release.
+   - `Soft Preemption` distinguishes `Superseded` (`committed_redirect`, `scene_invalidated`) from `Paused` (`PauseId` bracketing) so committed redirects keep deadlines and progress guards without inventing a physical pause.
+   - Live effect-edge preflight checks target/hit/focus evidence right before press edges. Physical takeover (`Physical`) beats companion hints (`PointerHint`), synthetic inputs (`Synthetic`), and external injected input (`ExternalInjected`).
+
+4. **Session context, five-role inference, and realtime sync (`src/context/`, `src/models/`, `src/config/`)**
+   `Owner`-managed `SessionContext` maintains typed task state, objectives, and pinned anchors outside append-only prompt epochs, projecting role-specific handovers without leaking raw rasters or adapter payloads. `Catalog` resolves `deskdive.toml` (`version = 1`) into a `RoutePlan` across bounded HTTP and interactive WebSocket exchanges. Realtime adapters enforce `ImagePrerequisite`, recipient-specific `FrameDelivery` barriers (1 s fallback without blocking voice interruption), local-first cancellation, per-recipient adaptive pacing, verified `supports_store_false` client replay, and optional `/v1/audio/speech` `VoiceOutput`.
+
+5. **Surfaces, framing, semantic snapshots, and supervised helpers (`src/desktop/`, `src/surface/`, `src/subprocess/`)**
+   - `ObservationIndex` and `ObservationViewport` track up to 64 pixel-free observation records and up to 16 half-open `ViewRegion` tiles with integer rounding for both pixel-center projection and half-open crop coverage, rejecting stale or expired contexts (`stale_context`, `observation_expired`, `stream_stalled`).
+   - Shared local frame records (`src/surface/frame.rs`) carry MessagePack metadata plus `RGB3`, `I420`, `JPEG`, or `REPT` payloads under a 32 MiB per-session budget with a 1-in-flight / 1-successor mailbox per recipient.
+   - `ExternalSurface` binds one exclusive surface (`ExternalCapture` or opt-in `ExternalControl` with fixed gestures only, zero dynamic ops, `<= 4 KiB` read-only feedback, `SceneInvalidated`, and `ExternalOperator` signals).
+   - Default-off `Frame Tap` shares clean excluded frames only when HUD visibility and exclusion coverage are verified, revoking immediately on protection, review, pause, takeover, or stop.
+   - `src/subprocess/` supervises external evaluators, UIA helpers, and external surface adapters with `env_clear()` allowlists, Unix process groups, or Windows suspended Job Objects (`JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE`), bounded I/O, and clean reaping.
+   - Fault-contained semantic snapshots (`src/desktop/semantic/`) separate `snapshot` from `focused_entry` across X11/Wayland AT-SPI2 (`zbus`, disabled under `--no-default-features`), macOS bounded AX worker, and Windows out-of-process UIA helper. `[privacy] excluded_apps` rejects excluded or unidentified windows before semantic reads or crops.
+   - Operator recording (`src/recording/`) and Still Export (`src/screenshots.rs`) remain completely separate from AI observations and memory.
+
+6. **Passive event stream, operational logging, and private storage (`src/session_events/`, `src/logging/`, `src/private_fs/`, `src/telemetry/`)**
+   When `[session_events] enabled = true`, `LocalSessionEvents` emits Schema `1` read-only `SessionFact` records (15 variants including `InputStateChanged` and `Gap`) while excluding rasters, raw commands, key identities, region labels, and adapter payloads. Operational logs (`src/logging/`) run off a bounded background writer with redaction, rotation, domain filters (`--log` / `[logging]`), and diskless fallback (`max_file_bytes = 0` or `stderr` defaults for management commands). Secrets live in environment variables or `0600` / native Win32 ACL storage (`src/private_fs/`) with `zeroize` buffer clearing on drop. Realtime barge-in recovery allows bare `Inspect` and `Wait` rebinding (`src/control/owner/dialogue.rs`), and Wayland physical takeover tracks clickpad buttons and slow motion rings (`src/control/owner/intervention.rs`). Local ACP uplinks (`src/daemon/acp.rs`) are frozen and deprecated for removal in the next release.
 
 ## Where to extend DeskDive
 
 | Task | Primary files |
 | --- | --- |
-| Add or fix a model provider protocol | `src/models/catalog.rs`, `src/models/brain/`, `src/models/exchange/` |
+| Add or adjust a model provider protocol | `src/models/catalog.rs`, `src/models/brain/`, `src/models/exchange/` |
 | Add a local decision or verify backend | `src/models/decider/`, `src/models/verify/`, `engine/vlx/` |
-| Add a motor or grounding adapter | `src/models/motor/`, `engine/dexter/`, `engine/grounder/` |
-| Fix Linux X11 capture, input, or overlay | `src/desktop/x11/`, `src/overlay/x11.rs` |
-| Fix Linux Wayland compositors (KWin, Sway, Hyprland, GNOME) | `src/desktop/wayland.rs`, `src/desktop/kwin.rs`, `src/overlay/wayland/` |
-| Fix macOS capture, input, tray, or safe-area HUD | `src/desktop/macos/`, `src/overlay/macos/`, `src/tray/macos.rs` |
-| Fix Windows capture, input, DPI, HUD, or tray | `src/desktop/win32/`, `src/overlay/win32.rs`, `src/tray/win32.rs` |
-| Adjust safety gate, takeover, or pacing rules | `src/control/owner.rs`, `src/control/gate.rs`, `src/control/motion.rs` |
-| Add a CLI subcommand or TUI view | `src/cli/`, `src/tui/` |
-| Add or adjust a coding agent host in `connect` | `src/connect/mod.rs` |
-| Update 8-locale UI copy | `src/i18n/catalog.rs` |
+| Adjust execution lineage, policy, or Hold | `src/control/lineage.rs`, `src/control/policy.rs`, `src/control/hold.rs`, `src/control/owner/` |
+| Extend external host IPC or MCP dispatch | `src/host/external.rs`, `src/host/external/`, `src/mcp.rs`, `src/daemon/server.rs` |
+| Implement an external surface adapter or frame format | `src/surface/external.rs`, `src/surface/frame.rs`, `src/surface/pacing.rs`, `src/surface/tap.rs` |
+| Adjust supervised subprocess containment | `src/subprocess/mod.rs`, `src/subprocess/unix.rs`, `src/subprocess/windows.rs` |
+| Fix semantic snapshot providers | `src/desktop/semantic/atspi.rs`, `src/desktop/semantic/ax.rs`, `src/desktop/semantic/uia.rs` |
+| Fix platform desktop or overlay backends | `src/desktop/{x11,wayland,macos,win32}/`, `src/overlay/` |
+| Adjust CLI, TUI, or host config registration | `src/cli/`, `src/tui/`, `src/connect/` |
+| Update 8-locale UI copy | `src/i18n/catalog.rs`, `src/ui_copy.rs` |
 
-## Post-v0.4.0 maintenance notes
-
-- After `v0.4.0` lands on `main`, development returns to open PR intake and regular `v0.4.x` releases to absorb queued and new community PRs faster.
-- Planned internal cleanup for `v0.4.x` includes splitting `src/desktop/wayland.rs`, trimming `Overlay` trait defaults, and moving shared value types into a neutral module without changing public CLI or config contracts.
-- Compatibility across four operating systems and multiple compositors may still have uncovered edge cases. Issues and PRs with `deskdive doctor --json` output are welcome.
+See also [`host-protocol.md`](./host-protocol.md), [`realtime.md`](./realtime.md), [`session-events.md`](./session-events.md), [`windows.md`](./windows.md), [`macos.md`](./macos.md), and [`wayland.md`](./wayland.md).

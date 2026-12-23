@@ -127,6 +127,7 @@ pub async fn run_local_self_check(
     hud: HudOptions,
 ) -> Result<HudSelfCheck, Box<dyn std::error::Error + Send + Sync>> {
     let desktop = platform_desktop()?;
+    desktop.configure_exclusions(&config.privacy.excluded_apps)?;
     let catalog = I18nCatalog::new(hud.locale);
     let overlay = platform_overlay_with_options(hud)?;
     // The platform factory also serves capture-only sessions with a no-op overlay.

@@ -57,6 +57,10 @@ pub fn merge_focus<T: PartialEq>(
         return Unavailable;
     }
     match (system, app) {
+        (Err(ProtectedEntryReason::SecureField | ProtectedEntryReason::SecureInput), _)
+        | (_, Err(ProtectedEntryReason::SecureField | ProtectedEntryReason::SecureInput)) => {
+            Protected
+        }
         (Err(reason), _) | (_, Err(reason)) => reason.evidence(),
         (Ok(Some(a)), Ok(Some(b))) if a == b => Clear,
         (Ok(None), Ok(None)) => UnknownFocus {
@@ -178,12 +182,12 @@ pub(super) fn is_command(lower: &str) -> bool {
     matches!(lower, "cmd" | "command" | "meta" | "super" | "win")
 }
 
-pub async fn before_key_down(
+pub(crate) async fn guard_key_down(
     key: &str,
     held: &[String],
     token: &CancellationToken,
     interrupted: &CancellationToken,
-    probe: impl FnOnce() -> TextEntryEvidence + Send + 'static,
+    probe: impl Future<Output = Result<TextEntryEvidence, DesktopError>>,
 ) -> Result<(), DesktopError> {
     let command = held.iter().any(|key| is_command(&key.to_ascii_lowercase()));
     if !is_protected_key_down(key, command) {
@@ -195,10 +199,26 @@ pub async fn before_key_down(
         biased;
         _ = token.cancelled() => Err(DesktopError::Cancelled),
         _ = interrupted.cancelled() => Err(DesktopError::Cancelled),
-        evidence = tokio::task::spawn_blocking(probe) => {
-            require_clear(evidence.map_err(|e| DesktopError::Backend(e.to_string()))?)
-        }
+        evidence = probe => require_clear(evidence?),
     }
+}
+
+// Standalone integration tests inject synchronous, controllably blocked probes.
+#[cfg(test)]
+#[allow(dead_code)]
+pub async fn before_key_down(
+    key: &str,
+    held: &[String],
+    token: &CancellationToken,
+    interrupted: &CancellationToken,
+    probe: impl FnOnce() -> TextEntryEvidence + Send + 'static,
+) -> Result<(), DesktopError> {
+    guard_key_down(key, held, token, interrupted, async {
+        tokio::task::spawn_blocking(probe)
+            .await
+            .map_err(|e| DesktopError::Backend(e.to_string()))
+    })
+    .await
 }
 
 /// Recording only blacks out on positive evidence. In particular the desktop
@@ -206,13 +226,41 @@ pub async fn before_key_down(
 #[cfg(target_os = "macos")]
 #[cfg_attr(test, allow(dead_code))]
 pub fn is_protected_input_active() -> bool {
-    use std::ffi::{CStr, c_char, c_void};
-
-    type CFRef = *const c_void;
+    use std::sync::{
+        atomic::{AtomicBool, Ordering},
+        mpsc,
+    };
     #[link(name = "Carbon", kind = "framework")]
     unsafe extern "C" {
         fn IsSecureEventInputEnabled() -> u8;
     }
+    // The recording thread polls every 150 ms. Always sample Carbon directly,
+    // even if the previous AX field lookup never returned. Keep its last
+    // positive result until a fresh probe completes.
+    if unsafe { IsSecureEventInputEnabled() != 0 } {
+        return true;
+    }
+    static SLOT: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+    static SECURE: AtomicBool = AtomicBool::new(false);
+    if let Ok(guard) = SLOT.try_lock() {
+        let (done, wait) = mpsc::channel();
+        let _ = std::thread::Builder::new()
+            .name("AX recording".into())
+            .spawn(move || {
+                SECURE.store(secure_field(), Ordering::Release);
+                drop(guard);
+                let _ = done.send(());
+            });
+        let _ = wait.recv_timeout(std::time::Duration::from_millis(150));
+    }
+    SECURE.load(Ordering::Acquire) || unsafe { IsSecureEventInputEnabled() != 0 }
+}
+
+#[cfg(target_os = "macos")]
+#[cfg_attr(test, allow(dead_code))]
+fn secure_field() -> bool {
+    use std::ffi::{CStr, c_char, c_void};
+    type CFRef = *const c_void;
     #[link(name = "ApplicationServices", kind = "framework")]
     unsafe extern "C" {
         fn AXIsProcessTrusted() -> u8;
@@ -259,9 +307,6 @@ pub fn is_protected_input_active() -> bool {
     }
 
     unsafe {
-        if IsSecureEventInputEnabled() != 0 {
-            return true;
-        }
         if AXIsProcessTrusted() == 0 {
             return false;
         }

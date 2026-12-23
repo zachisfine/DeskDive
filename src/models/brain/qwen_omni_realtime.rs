@@ -1,5 +1,4 @@
 //! DashScope workspace routing, semantic VAD and audio-before-image ordering.
-use futures::future::BoxFuture;
 use serde_json::{Value, json};
 use url::Url;
 
@@ -10,7 +9,11 @@ use super::{
 use crate::{
     config::{EpochSnapshot, ProviderCacheConfig, ProviderConfig, QwenRegion},
     models::{
-        exchange::interactive::{AudioPolicy, Event, Frames, InteractiveWire, Live, Outbound},
+        ContinuationTrigger, ImagePrerequisite, InteractiveCapabilities, NegotiatedSession,
+        UsageScope,
+        exchange::interactive::{
+            AudioPolicy, Event, Frames, InteractiveWire, Live, Outbound, negotiate,
+        },
         wire::realtime,
     },
 };
@@ -83,17 +86,14 @@ impl DashScopeRealtime {
         let host = url.host_str().unwrap_or_default();
         let wire = Self {
             cache: profile.cache.clone().unwrap_or_default(),
-            custom: !matches!(
-                host,
-                "dashscope.aliyuncs.com" | "dashscope-intl.aliyuncs.com"
-            ) && !host.ends_with(".maas.aliyuncs.com"),
+            custom: !host.trim_end_matches('.').ends_with(".aliyuncs.com"),
         };
         Ok(Live::with_wire(
             Transport::realtime(url, key)?,
             wire,
             motor,
             true,
-            profile.vision_max_edge,
+            profile,
         ))
     }
 }
@@ -105,7 +105,7 @@ impl InteractiveWire for DashScopeRealtime {
         prefix: &'a EpochSnapshot,
         tools: Option<Vec<Value>>,
         base: Option<&'a str>,
-    ) -> BoxFuture<'a, Result<(), ModelError>> {
+    ) -> crate::models::wire::Setup<'a> {
         Box::pin(async move {
             // Keep the stable reference prefix ahead of the rolling summary.
             // Only compatible gateways accept explicit local KV slot hints.
@@ -120,12 +120,12 @@ impl InteractiveWire for DashScopeRealtime {
             if self.custom {
                 openai_compat::cache(&mut session, &self.cache);
             }
-            configure(socket, session).await
+            setup_session(socket, session, self.custom).await
         })
     }
 
     fn audio_policy(&self) -> AudioPolicy {
-        AudioPolicy::AudioBeforeImage
+        AudioPolicy::Buffered
     }
 
     fn encode(&mut self, message: Outbound<'_>) -> Frames {
@@ -148,12 +148,21 @@ impl InteractiveWire for DashScopeRealtime {
 
 pub(in crate::models) async fn configure(
     socket: &mut Socket,
-    mut session: Value,
+    session: Value,
 ) -> Result<(), ModelError> {
+    setup_session(socket, session, false).await.map(|_| ())
+}
+
+async fn setup_session(
+    socket: &mut Socket,
+    mut session: Value,
+    custom: bool,
+) -> Result<NegotiatedSession, ModelError> {
     let detection =
         json!({"type":"semantic_vad","create_response":false,"interrupt_response":true});
     session["modalities"] = json!(["text", "audio"]);
     session["turn_detection"] = detection.clone();
+    let tools = session.get("tools").is_some();
     let ack = realtime::update_session(socket, session).await?;
     if detection
         .as_object()
@@ -165,5 +174,67 @@ pub(in crate::models) async fn configure(
             "Expected Qwen session.updated with semantic_vad and manual response creation".into(),
         ));
     }
-    Ok(())
+    dashscope_session(&ack, tools, custom)
+}
+
+fn dashscope_session(
+    ack: &Value,
+    tools: bool,
+    custom: bool,
+) -> Result<NegotiatedSession, ModelError> {
+    let mut session = negotiate(
+        ack,
+        InteractiveCapabilities {
+            audio_input: true,
+            audio_output: true,
+            vision: true,
+            tools,
+            image_prerequisite: Some(ImagePrerequisite::AudioOrTextSent),
+            continuation: Some(ContinuationTrigger::ResponseCreate),
+            // Semantic VAD handles interruption at the server.
+            usage: UsageScope::Live,
+            ..Default::default()
+        },
+    )?;
+    if !custom {
+        session.capabilities.image_prerequisite = Some(ImagePrerequisite::AudioSent);
+        session.capabilities.cumulative_ack = false;
+    }
+    Ok(session)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn official_dashscope_never_unlocks_images_with_text() {
+        let ack = json!({"id":"q", "capabilities":{"image_prerequisite":"audio_or_text_sent"}});
+        let session = dashscope_session(&ack, false, false).unwrap();
+        let caps = session.capabilities;
+        assert_eq!(session.engine_session.as_deref(), Some("q"));
+        assert!(!caps.tools && !caps.image_ready(false, true));
+        assert!(caps.image_ready(true, false));
+        assert_eq!(caps.image_prerequisite, Some(ImagePrerequisite::AudioSent));
+        let text = realtime::encode(Outbound::Text("hello"), true);
+        assert_eq!(text.now.len(), 1);
+        assert_eq!(text.now[0]["item"]["content"][0]["type"], "input_text");
+        assert_eq!(text.after_screen.unwrap()["type"], "response.create");
+    }
+
+    #[test]
+    fn compatible_gateways_honor_the_declared_prerequisite() {
+        for (rule, without_media, after_text) in [
+            ("audio_sent", false, false),
+            ("audio_or_text_sent", false, true),
+            ("none", true, true),
+        ] {
+            let ack = json!({"capabilities":{"image_prerequisite":rule, "tools":false}});
+            let caps = dashscope_session(&ack, true, true).unwrap().capabilities;
+            assert!(!caps.tools);
+            assert_eq!(caps.image_ready(false, false), without_media);
+            assert_eq!(caps.image_ready(false, true), after_text);
+            assert!(caps.image_ready(true, false));
+        }
+    }
 }

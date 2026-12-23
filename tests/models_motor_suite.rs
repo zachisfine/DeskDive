@@ -1397,18 +1397,25 @@ async fn grounding_retries_empty_candidates_and_rebinds_a_single_match() {
         })
     ));
     for id in [4, 5] {
+        // The resolved Target is cached with its bounds and rebound to the
+        // current observation, without a second grounding request.
         assert_eq!(
-            run(id).try_next().await.unwrap(),
-            Some(MotorEvent::Target {
-                observation_id: id,
-                point: NormPoint { x: 0.5, y: 0.8 },
-                bounds: Some(Rect {
-                    x: -120,
-                    y: 120,
-                    width: 41,
-                    height: 21
-                }),
-            })
+            run(id).try_collect::<Vec<_>>().await.unwrap(),
+            [
+                MotorEvent::Target {
+                    observation_id: id,
+                    point: NormPoint { x: 0.5, y: 0.8 },
+                    bounds: Some(Rect {
+                        x: -120,
+                        y: 120,
+                        width: 41,
+                        height: 21
+                    }),
+                },
+                MotorEvent::Finished {
+                    status: MotorStatus::Completed,
+                },
+            ]
         );
     }
     let requests = requests.await.unwrap();

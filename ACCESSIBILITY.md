@@ -20,7 +20,8 @@ DeskDive aims to remain usable across keyboard-only terminals, assistive environ
 
 - Native Wayland currently remains capture-only; trusted desktop confirmation cards and native actuation are unavailable there. GNOME does not provide `wlr-layer-shell` overlay support.
 - DeskDive does not bundle a screen reader or standalone text-to-speech synthesizer.
-- Screen reader announcements for floating HUD layers and full live-IME assistive testing across macOS and Windows have not yet been audited on hardware.
+- On Windows, `overlay_annotate` labels are currently visual-only. DeskDive does not expose them as a screen-reader live region or announce them automatically to NVDA. The overlay passes pointer events through to the underlying app, so hovering over a label exposes no separate screen-reader target. Ask the connected assistant to include equivalent hints in its text reply. [Issue #255](https://github.com/lymvista/DeskDive/issues/255) remains open for future opt-in accessibility work.
+- Hardware testing of floating HUD announcements and live IME accessibility is still pending on macOS and Windows.
 - On macOS, `UnknownFocus` text-entry confirmation requires explicit opt-in (`[control] unknown_text_focus = "confirm"`) and still blocks secure fields.
 
 ## Reporting accessibility barriers

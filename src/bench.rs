@@ -103,9 +103,14 @@ impl Sample {
     fn error(metric: &'static str, error: ModelError, elapsed: Duration) -> Self {
         let category = match error {
             ModelError::Unavailable(_) => return Self::skipped(metric, "Model unavailable"),
+            ModelError::Unsupported(_) => {
+                return Self::skipped(metric, "Unsupported exchange operation");
+            }
             ModelError::Config(_) | ModelError::MissingEnv { .. } => "configuration",
-            ModelError::Transport(_) => "transport",
-            ModelError::Protocol(_) => "protocol",
+            ModelError::Transport(_) | ModelError::Http { .. } | ModelError::Io { .. } => {
+                "transport"
+            }
+            ModelError::Protocol(_) | ModelError::Rpc { .. } => "protocol",
             ModelError::DeadlineExceeded => "deadline",
             ModelError::Cancelled => "cancelled",
         };

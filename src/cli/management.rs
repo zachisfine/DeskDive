@@ -79,6 +79,62 @@ impl From<serde_json::Error> for ManagementError {
     }
 }
 
+/// The bootstrap pipe accepts only a closed, content-free report.
+#[derive(Debug, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum StartupStage {
+    Config,
+    Logging,
+    Runtime,
+    DesktopInit,
+    IpcBind,
+}
+
+#[derive(Debug, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum StartupCode {
+    InvalidConfig,
+    Unavailable,
+    Busy,
+    Failed,
+}
+
+#[derive(Debug, serde::Serialize, serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct StartupFailure {
+    pub stage: StartupStage,
+    pub code: StartupCode,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub os_error: Option<i32>,
+}
+
+impl std::fmt::Display for StartupFailure {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "Daemon startup failed ({})", json!(self))
+    }
+}
+impl std::error::Error for StartupFailure {}
+
+fn startup_error(error: io::Error) -> ManagementError {
+    let Some(report) = error
+        .get_ref()
+        .and_then(|e| e.downcast_ref::<StartupFailure>())
+    else {
+        return ExitStatusCode::Runtime.into();
+    };
+    let code = match report.code {
+        StartupCode::InvalidConfig => ExitStatusCode::Config,
+        StartupCode::Unavailable => ExitStatusCode::Unavailable,
+        StartupCode::Busy => ExitStatusCode::Blocked,
+        StartupCode::Failed => ExitStatusCode::Runtime,
+    };
+    ManagementError {
+        code,
+        detail: Some(report.to_string()),
+        json: Some(json!({"ok":false, "error":code.name(), "detail":report})),
+    }
+}
+
 /// Process ownership and logging belong to the executable, outside the IPC protocol.
 pub trait DaemonProcess {
     fn run(&self) -> futures::future::BoxFuture<'_, io::Result<()>>;
@@ -125,23 +181,23 @@ pub async fn dispatch_daemon(
     ipc: &dyn DaemonIpc,
     process: &dyn DaemonProcess,
     action: DaemonCommand,
-) -> Result<Value, ExitStatusCode> {
+) -> Result<Value, ManagementError> {
     match action {
-        DaemonCommand::Status => ipc_output(ipc.status().await),
-        DaemonCommand::Stop => ipc_output(ipc.request(IpcRequest::Shutdown).await),
+        DaemonCommand::Status => Ok(ipc_output(ipc.status().await)?),
+        DaemonCommand::Stop => Ok(ipc_output(ipc.request(IpcRequest::Shutdown).await)?),
         DaemonCommand::Start => process
             .start()
             .map(|pid| json!({"pid":pid}))
-            .map_err(|_| ExitStatusCode::Runtime),
+            .map_err(startup_error),
         DaemonCommand::Run => process
             .run()
             .await
             .map(|()| json!({"state":"stopped"}))
-            .map_err(|_| ExitStatusCode::Runtime),
+            .map_err(|_| ManagementError::from(ExitStatusCode::Runtime)),
         DaemonCommand::Logs => process
             .logs()
             .map(|logs| json!({"logs":logs}))
-            .map_err(|_| ExitStatusCode::Runtime),
+            .map_err(|_| ManagementError::from(ExitStatusCode::Runtime)),
     }
 }
 

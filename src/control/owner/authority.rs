@@ -8,12 +8,20 @@ use serde::{Deserialize, Serialize};
 )]
 pub struct ExecutionEpoch(pub u64);
 
+// Preserve the numeric ExecutionEpoch on legacy status responses.
+#[derive(Serialize, Deserialize)]
+#[serde(remote = "ExecutionEpoch")]
+pub(crate) struct EpochRef(#[serde(with = "crate::decimal")] u64);
+
 /// Provenance attached to an asynchronously proposed control step or review.
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub struct ProposalOrigin {
     pub session_id: String,
+    #[serde(with = "EpochRef")]
     pub epoch: ExecutionEpoch,
+    #[serde(with = "crate::decimal")]
     pub generation_id: u64,
+    #[serde(with = "crate::decimal")]
     pub turn_id: u64,
 }
 
@@ -56,6 +64,9 @@ pub struct Authority {
     active: bool,
     next_id: u64,
     grant: Option<Grant>,
+    // Standalone grant arbiters have no Session. Owner always binds its arbiter.
+    binding: Option<super::SurfaceBindingRef>,
+    committed: Option<ProposalOrigin>,
 }
 
 impl Default for Authority {
@@ -71,6 +82,8 @@ impl Authority {
             active: true,
             next_id: 1,
             grant: None,
+            binding: None,
+            committed: None,
         }
     }
 
@@ -96,6 +109,10 @@ impl Authority {
     pub fn owner(&mut self, now: Instant) -> Option<GrantOwner> {
         self.clear_expired_or_stale(now);
         self.grant.map(|g| g.owner)
+    }
+
+    pub(super) fn expires_at(&self) -> Option<Instant> {
+        self.grant.and_then(|g| g.expires_at)
     }
 
     /// Non-mutating snapshot of the current owner without updating expiry state.
@@ -137,15 +154,36 @@ impl Authority {
         })
     }
 
+    pub(super) fn bind(&mut self, binding: super::SurfaceBindingRef) {
+        self.binding = Some(binding);
+        self.committed = None;
+    }
+
+    pub(super) fn commit(&mut self, origin: ProposalOrigin) {
+        self.committed = Some(origin);
+    }
+
+    pub(super) fn retire(&mut self) {
+        self.committed = None;
+    }
+
+    pub(super) fn bound_to(&self, binding: super::SurfaceBindingRef) -> bool {
+        self.binding == Some(binding)
+    }
+
     /// Checks whether an asynchronous proposal remains valid under current authority.
     pub fn permits(&self, origin: &ProposalOrigin) -> bool {
-        self.active && origin.epoch == self.epoch
+        self.active
+            && origin.epoch == self.epoch
+            && origin.turn_id != 0
+            && (self.binding.is_none() || self.committed.as_ref() == Some(origin))
     }
 
     /// Immediately invalidates any active grant and bumps `ExecutionEpoch`.
     pub fn revoke(&mut self) -> ExecutionEpoch {
         self.epoch = ExecutionEpoch(self.epoch.0.saturating_add(1));
         self.active = false;
+        self.retire();
         self.grant = None;
         self.epoch
     }

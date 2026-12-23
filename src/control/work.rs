@@ -3,6 +3,8 @@
 use std::future::Future;
 use tokio_util::sync::CancellationToken;
 
+#[cfg(target_os = "linux")]
+use crate::desktop::xdg::resolve_launch_target;
 use crate::{
     desktop::{
         FocusMatch, InterventionSource, Primitive, TextEntryEvidence, focus::pick_focus_window,
@@ -17,8 +19,41 @@ use crate::{
 use super::owner::session::Location;
 use super::*;
 
+pub(super) struct SemanticBinding {
+    pub source: crate::host::observation::SemanticSource,
+    pub sample: crate::desktop::SemanticSnapshot,
+    pub geometry: Option<crate::desktop::WindowGeometry>,
+    pub monitors: Vec<crate::desktop::MonitorInfo>,
+}
+
+impl Update {
+    pub(super) fn node_ids(&self) -> impl Iterator<Item = u64> {
+        let targets = match self {
+            Self::Ready(
+                Action::Move { target }
+                | Action::Click { target, .. }
+                | Action::Scroll { target, .. }
+                | Action::Inspect {
+                    target: Some(target),
+                },
+            ) => [Some(target), None],
+            Self::Ready(Action::Drag { from, to }) => [Some(from), Some(to)],
+            _ => [None, None],
+        };
+        targets.into_iter().filter_map(|target| match target {
+            Some(Target::Node(id)) => Some(*id),
+            _ => None,
+        })
+    }
+}
+
 pub(super) struct Work {
     pub ctx: Ctx,
+    pub attempt: Option<Arc<execution::Attempt>>,
+    pub binding: SurfaceBinding,
+    pub topology: u64,
+    pub semantic: Option<Arc<SemanticBinding>>,
+    pub policy: Arc<execution::Policy>,
     pub pacing: ActionPacing,
     pub post_action: PostAction,
     pub entry: Option<TextEntryEvidence>,
@@ -59,6 +94,94 @@ impl VerifyBudget {
 }
 
 impl Work {
+    /// Node numbers are local to a traversal. They are never motor queries.
+    pub(super) fn node_location(
+        &self,
+        id: u64,
+        screen: Rect,
+    ) -> Result<(NormPoint, Rect), RefusalCode> {
+        let binding = self.semantic.as_ref().ok_or(RefusalCode::StaleContext)?;
+        let node = binding
+            .sample
+            .nodes
+            .iter()
+            .find(|n| u64::from(n.id) == id)
+            .ok_or(RefusalCode::StaleTarget)?;
+        if node.protected {
+            return Err(RefusalCode::ProtectedEntry);
+        }
+        let bounds = node.bounds.ok_or(RefusalCode::StaleTarget)?;
+        let center =
+            crate::models::motor::center(bounds, screen).map_err(|_| RefusalCode::StaleTarget)?;
+        Ok((center, bounds))
+    }
+
+    /// Re-sample off the input loop, before policy and again after confirmation.
+    /// The press edge still uses only the ordinary lightweight native preflight.
+    pub(super) async fn check_nodes(
+        &self,
+        update: &Update,
+        frame: &Observation,
+    ) -> Result<bool, RefusalCode> {
+        use RefusalCode::{ProtectedEntry, StaleContext, StaleTarget};
+        let binding = self.semantic.as_ref().ok_or(StaleContext)?;
+        let sample = &binding.sample;
+        if self.binding.kind != SurfaceKind::Native
+            || sample.binding != self.binding.reference
+            || sample.topology_revision != self.topology
+            || frame.monitors != binding.monitors
+        {
+            return Err(StaleContext);
+        }
+        let window = binding.geometry.ok_or(StaleTarget)?;
+        if self.desktop.window_identity(frame).as_ref() != Some(&sample.window)
+            || execution::window_geometry(self.desktop.as_ref(), frame) != Some(window)
+        {
+            return Err(StaleTarget);
+        }
+        for id in update.node_ids() {
+            let (center, bounds) = self.node_location(id, frame.bounds)?;
+            let visible = window.visible_frame_bounds.unwrap_or(window.outer_bounds);
+            crate::models::motor::center(bounds, visible).map_err(|_| StaleTarget)?;
+            let point = center.to_pixel(frame.bounds).map_err(|_| StaleTarget)?;
+            if (!frame.monitors.is_empty()
+                && !frame
+                    .monitors
+                    .iter()
+                    .any(|m| m.bounds.contains(point.0, point.1)))
+                || self
+                    .hit_window(point, &sample.window)
+                    .await?
+                    .is_some_and(|hit| hit != sample.window)
+            {
+                return Err(StaleTarget);
+            }
+        }
+        let live = self
+            .wait(binding.source.snapshot())
+            .await
+            .map_err(|_| StaleContext)?;
+        if live.sampled_mono_us < sample.sampled_mono_us || live.window != sample.window {
+            return Err(StaleTarget);
+        }
+        let mut review = false;
+        for id in update.node_ids() {
+            let node = live
+                .nodes
+                .iter()
+                .find(|n| u64::from(n.id) == id)
+                .ok_or(StaleTarget)?;
+            if node.protected {
+                return Err(ProtectedEntry);
+            }
+            if !sample.nodes.contains(node) {
+                return Err(StaleTarget);
+            }
+            review |= node.name.as_deref().is_some_and(gate::destructive);
+        }
+        Ok(review)
+    }
+
     // A short advisory call may expire independently of the enclosing action.
     pub(super) async fn decide<T>(
         &self,
@@ -219,13 +342,120 @@ impl Work {
                 "Desktop input disabled".into(),
             ));
         }
-        self.wait(self.desktop.apply_paced(
+        self.apply_edge(id, primitive, None, self.ctx.deadline)
+            .await
+    }
+
+    pub(super) async fn apply_edge(
+        &self,
+        id: u64,
+        primitive: Primitive,
+        press: Option<NormPoint>,
+        deadline: Instant,
+    ) -> Result<Receipt, ControlError> {
+        use DispatchDisposition::*;
+        let a = self.attempt.as_ref().ok_or(ControlError::Unavailable)?;
+        if a.effect != Effect::DesktopInput || self.binding.kind != SurfaceKind::Native {
+            return Err(a.refuse(RefusalCode::InputUnavailable));
+        }
+        let frame = self
+            .last
+            .as_ref()
+            .ok_or(DesktopError::StaleObservation(id))?;
+        let deadline = deadline.min(a.deadline).min(self.ctx.deadline);
+        let release = matches!(primitive, Primitive::Release { .. });
+        let sampled_move =
+            <dyn DesktopBackend>::sample_timing() && matches!(primitive, Primitive::Move { .. });
+        let target = |point: NormPoint| -> Result<ResolvedTarget, DesktopError> {
+            Ok(ResolvedTarget {
+                point: point.to_pixel(frame.bounds)?,
+                bounds: None,
+            })
+        };
+        let anchor = match &primitive {
+            Primitive::Move { point }
+            | Primitive::Click { point, .. }
+            | Primitive::Scroll { target: point, .. }
+            | Primitive::Drag { from: point, .. } => Some(target(*point)?.point),
+            Primitive::Press { .. } => {
+                Some(target(press.ok_or(DesktopError::StaleObservation(id))?)?.point)
+            }
+            _ => None,
+        };
+        if a.bound.get().is_none() && !release {
+            let step = match &primitive {
+                Primitive::Move { point } => ResolvedStep::Move(target(*point)?),
+                Primitive::Click {
+                    point,
+                    button,
+                    count,
+                } => ResolvedStep::Click {
+                    target: target(*point)?,
+                    button: *button,
+                    count: *count,
+                },
+                Primitive::Drag { from, to, .. } => ResolvedStep::Drag {
+                    from: target(*from)?,
+                    to: target(*to)?,
+                },
+                Primitive::Scroll { target: p, delta } => ResolvedStep::Scroll {
+                    target: target(*p)?,
+                    delta: *delta,
+                },
+                Primitive::Key { chord } => ResolvedStep::Key {
+                    chord: chord.clone(),
+                },
+                Primitive::Text(text) => ResolvedStep::Text(text.clone()),
+                _ => return Err(a.refuse(RefusalCode::StaleContext)),
+            };
+            self.evaluate(
+                frame,
+                &ResolvedAction {
+                    observation_id: id,
+                    bounds: frame.bounds,
+                    step,
+                },
+            )
+            .await?;
+        }
+        let pin = if release || sampled_move {
+            None
+        } else {
+            Some(self.preflight(frame, anchor).await?)
+        };
+        if !release && (Instant::now() >= deadline || self.ctx.cancellation_token.is_cancelled()) {
+            return Err(DesktopError::Cancelled.into());
+        }
+        let sent = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let action = self.desktop.apply_paced(
             id,
             primitive,
             self.pacing,
             self.ctx.cancellation_token.clone(),
-        ))
-        .await
+        );
+        let result = if let Some(pin) = pin {
+            self.wait(<dyn DesktopBackend>::with_target(
+                pin,
+                deadline,
+                sent.clone(),
+                action,
+            ))
+            .await
+        } else {
+            self.wait(action).await
+        };
+        match &result {
+            Ok(_) => a.mark(id, Dispatched),
+            Err(ControlError::Desktop(DesktopError::Preflight(code))) => {
+                a.refuse(*code);
+                if sent.load(std::sync::atomic::Ordering::Relaxed) {
+                    a.mark(id, Partial);
+                }
+            }
+            Err(_) if sent.load(std::sync::atomic::Ordering::Relaxed) => a.mark(id, Partial),
+            Err(_) => a.mark(id, Uncertain),
+        }
+        result
     }
 
     pub(super) fn record_pointer(
@@ -300,6 +530,11 @@ impl Work {
             Update::SemanticAction { intent, target, .. } => {
                 match intent.to_ascii_lowercase().as_str() {
                     "open_url" => ResolvedStep::OpenUrl(target.clone()),
+                    #[cfg(target_os = "linux")]
+                    name @ "launch_app" if native::validate_target(name, target).is_ok() => {
+                        let id = self.wait(resolve_launch_target(target.clone())).await?;
+                        ResolvedStep::LaunchApp(id)
+                    }
                     "launch_app" => ResolvedStep::LaunchApp(target.clone()),
                     "focus_window" => ResolvedStep::FocusWindow(target.clone()),
                     "clipboard_paste" if target.is_empty() => ResolvedStep::Key {
@@ -423,6 +658,10 @@ impl Work {
             *baseline = before.clone();
         }
         Ok(matches(before).then(|| {
+            self.attempt
+                .as_ref()
+                .unwrap()
+                .mark(before.observation_id, DispatchDisposition::AlreadySatisfied);
             ResultMsg::Verified(Evidence {
                 observation_id: before.observation_id,
                 verdict: Verdict::Confirmed {
@@ -461,12 +700,10 @@ impl Work {
                 .await
                 .ok()?;
             let cancel = self.ctx.cancellation_token.clone();
+            let pixels = source.frame.clone();
             let staged = tokio::task::spawn_blocking(move || {
                 let mut png = std::io::Cursor::new(Vec::new());
-                source
-                    .frame
-                    .write_to(&mut png, image::ImageFormat::Png)
-                    .ok()?;
+                pixels.write_to(&mut png, image::ImageFormat::Png).ok()?;
                 crate::screenshots::stage_png(&settings, png.get_ref(), &cancel).ok()
             })
             .await
@@ -479,10 +716,14 @@ impl Work {
             {
                 return None;
             }
+            self.preflight(&source, None).await.ok()?;
             tokio::task::spawn_blocking(move || staged.commit())
                 .await
                 .ok()?
                 .ok()?;
+            self.attempt
+                .as_ref()?
+                .mark(source.observation_id, DispatchDisposition::Dispatched);
             Some(source.observation_id)
         }
         .await;
@@ -508,6 +749,40 @@ impl Work {
         before_out: Option<&mut Observation>,
     ) -> Result<ResultMsg, ControlError> {
         telemetry::scope_motion(self.execute_inner(update, instant, pin, before_out)).await
+    }
+
+    async fn before_native(
+        &self,
+        frame: &Observation,
+        destination: Option<&str>,
+        focus: Option<&str>,
+    ) -> Result<(), ControlError> {
+        let a = self.attempt.as_ref().unwrap();
+        if a.bound.get().is_none()
+            && let Some(query) = focus
+        {
+            // A focus lookup can refresh its baseline while enumerating windows.
+            self.evaluate(
+                frame,
+                &ResolvedAction {
+                    observation_id: frame.observation_id,
+                    bounds: frame.bounds,
+                    step: ResolvedStep::FocusWindow(query.into()),
+                },
+            )
+            .await?;
+        }
+        if self.binding.kind != SurfaceKind::Native
+            || a.bound
+                .get()
+                .and_then(|b| b.request().destination.as_ref())
+                .is_some_and(|w| Some(w.id.as_str()) != destination)
+        {
+            return Err(a.refuse(RefusalCode::StaleTarget));
+        }
+        self.preflight(frame, None).await?;
+        a.mark(frame.observation_id, DispatchDisposition::Uncertain);
+        Ok(())
     }
 
     async fn execute_inner(
@@ -544,6 +819,17 @@ impl Work {
                 None,
             ));
         }
+        if matches!(
+            update,
+            Update::Ready(Action::Inspect {
+                target: Some(Target::Node(_))
+            })
+        ) {
+            let frame = self.capture(self.capture_request.clone()).await?;
+            if let Err(code) = self.check_nodes(&update, &frame).await {
+                return Ok(ResultMsg::Failed(code.label().into()));
+            }
+        }
         if matches!(update, Update::Ready(Action::Inspect { target: None })) {
             let started_at = Instant::now();
             let observation_id = self
@@ -561,6 +847,10 @@ impl Work {
         }
         match gate::effect(&update) {
             gate::Effect::ReadOnly => {}
+            gate::Effect::ExternalInput => {
+                // The native worker has no external dispatch path.
+                return Ok(ResultMsg::Failed("adapter_unavailable".into()));
+            }
             gate::Effect::StillExport => {
                 return Ok(ResultMsg::Failed(STILL_EXPORT_UNAVAILABLE.into()));
             }
@@ -637,6 +927,8 @@ impl Work {
                                         return Ok(confirmed);
                                     }
                                     id = before.observation_id;
+                                    self.before_native(&before, Some(&chosen.id), Some(&target))
+                                        .await?;
                                     let activated = self
                                         .wait(self.desktop.focus_window_by_id(&chosen.id))
                                         .await?;
@@ -653,6 +945,12 @@ impl Work {
                                         // (AppActivate sometimes does after it has
                                         // focused the window) must not end the step.
                                         // Cancellation and deadline errors still do.
+                                        self.before_native(
+                                            &before,
+                                            Some(&chosen.id),
+                                            Some(&target),
+                                        )
+                                        .await?;
                                         match self
                                             .wait(native::launch("focus_window", &chosen.title))
                                             .await
@@ -691,9 +989,14 @@ impl Work {
                                 return Ok(confirmed);
                             }
                             id = before.observation_id;
+                            self.before_native(&before, None, Some(&target)).await?;
                             self.wait(native::launch("focus_window", &target)).await?;
                             predicate = Some(OsPredicate::WindowTitleContains(target));
                         }
+                        self.attempt
+                            .as_ref()
+                            .unwrap()
+                            .mark(id, DispatchDisposition::Dispatched);
                         let receipt = Receipt {
                             observation_id: id,
                             started_at,
@@ -702,7 +1005,23 @@ impl Work {
                         (receipt, None)
                     }
                     name @ ("open_url" | "launch_app") => {
-                        self.wait(native::launch(name, &target)).await?;
+                        let resolved_target = match name {
+                            #[cfg(target_os = "linux")]
+                            "launch_app" if native::validate_target(name, &target).is_ok() => {
+                                let pin = pin.or_else(|| self.attempt.as_ref()?.resolved.get());
+                                match pin.map(|p| &p.step) {
+                                    Some(ResolvedStep::LaunchApp(id)) => id,
+                                    _ => &self.wait(resolve_launch_target(target.clone())).await?,
+                                }
+                            }
+                            _ => &target,
+                        };
+                        self.before_native(&before, None, None).await?;
+                        let dispatch = native::dispatch(self, name, resolved_target).await?;
+                        self.attempt.as_ref().unwrap().mark(id, dispatch);
+                        if dispatch != DispatchDisposition::Dispatched {
+                            return Ok(ResultMsg::Failed(format!("Native dispatch: {dispatch:?}")));
+                        }
                         let receipt = Receipt {
                             observation_id: id,
                             started_at,

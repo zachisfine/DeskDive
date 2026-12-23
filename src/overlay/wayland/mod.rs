@@ -148,6 +148,30 @@ impl Windows {
         Ok(mapped)
     }
 
+    fn sync_layers(&mut self, wait_for_pill: bool) -> ResultOf<()> {
+        let deadline = Instant::now() + TIMEOUT;
+        while !self.present()?
+            || (wait_for_pill && !self.face.as_ref().is_some_and(Plane::frame_ready))
+        {
+            let remaining = deadline.saturating_duration_since(Instant::now());
+            if remaining.is_zero() || self.display.state.closed {
+                return Err(OverlayError::Unavailable(
+                    "Wayland layer did not map".into(),
+                ));
+            }
+            self.display.read(-1, Some(remaining))?;
+            self.display
+                .queue
+                .dispatch_pending(&mut self.display.state)
+                .map_err(backend)?;
+        }
+        self.display.sync(TIMEOUT)?;
+        if wait_for_pill && (self.display.state.closed || self.display.state.outputs_changed) {
+            return Err(OverlayError::Unavailable("Wayland layer changed".into()));
+        }
+        Ok(())
+    }
+
     fn stage_canvas(
         &mut self,
         image: &Pixmap,
@@ -348,23 +372,18 @@ impl Surfaces for Windows {
         true
     }
 
+    fn confirm_pill_visible(&mut self) -> ResultOf<()> {
+        if !self.visible || self.face.is_none() {
+            return Err(OverlayError::sharing_unavailable());
+        }
+        // A same-size change can still be waiting for a free wl_shm slot.
+        // Wait for the frame callback on the committed Pill buffer too.
+        self.sync_layers(true)
+    }
+
     fn set_visible(&mut self, visible: bool) -> Result<(), OverlayError> {
         self.visible = visible;
-        let deadline = Instant::now() + TIMEOUT;
-        while !self.present()? {
-            let remaining = deadline.saturating_duration_since(Instant::now());
-            if remaining.is_zero() || self.display.state.closed {
-                return Err(OverlayError::Unavailable(
-                    "Wayland layer did not map".into(),
-                ));
-            }
-            self.display.read(-1, Some(remaining))?;
-            self.display
-                .queue
-                .dispatch_pending(&mut self.display.state)
-                .map_err(backend)?;
-        }
-        self.display.sync(TIMEOUT)
+        self.sync_layers(false)
     }
 
     fn set_editing(&mut self, _editing: bool) -> Result<(), OverlayError> {

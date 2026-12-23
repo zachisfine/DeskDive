@@ -83,6 +83,10 @@ impl AudioBackend for MockAudio {
     fn playback_position(&self) -> Option<PlaybackPosition> {
         self.output.lock().unwrap().position
     }
+    fn playback_precision(&self) -> PlaybackPrecision {
+        self.playback_position()
+            .map_or(PlaybackPrecision::Unknown, |p| p.precision)
+    }
     fn interrupted(&self, prefix: PlaybackPosition) {
         self.output.lock().unwrap().interrupted = Some(prefix);
     }

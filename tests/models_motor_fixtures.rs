@@ -38,6 +38,7 @@ pub fn profile(adapter: &str, endpoint: Option<String>) -> ProfileConfig {
         cache: None,
         timeout_secs: None,
         vision_max_edge: None,
+        ..Default::default()
     }
 }
 

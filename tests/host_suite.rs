@@ -1,3 +1,5 @@
+#[path = "fixtures/surface/mod.rs"]
+pub mod fixtures;
 #[path = "control_support.rs"]
 pub mod support;
 
@@ -5,13 +7,15 @@ use deskdive::{
     config::AppConfig,
     control::{
         Action, ActionBlock, ActionBlockStep, BlockOutcome, ClaimError, DesktopClaim,
-        ExecutionMode, GrantOwner, ResultMsg, SessionResetOutcome, SessionState, Update,
+        ExecutionMode, GrantOwner, RefusalCode, ResultMsg, SessionResetOutcome, SessionState,
+        Update,
     },
     daemon::{DaemonIpc, DaemonServer, IpcRequest, IpcResponse, LocalIpcClient, spawn_ipc_server},
-    desktop::Rect,
+    desktop::{CoordinateSpace, ObservationViewport, Rect},
     host::{
-        Assessment, Host, HostError, IpcHost, LocalHost, PostAction, Rejection, SubmissionOutcome,
-        SubmitOptions,
+        ActRequest, Assessment, ClientId, ExternalAction, ExternalHost, ExternalReply,
+        ExternalRequest, Host, HostCapabilities, HostError, IpcHost, LocalHost, ObserveResult,
+        PostAction, Rejection, RequestId, RequestState, SubmissionOutcome, SubmitOptions,
     },
     models::Verdict,
     overlay::FakeOverlay,
@@ -44,6 +48,16 @@ impl Fixture {
     async fn start_with_config(remote: bool, dir: tempfile::TempDir, app: &AppConfig) -> Self {
         let io = Arc::new(Harness::default());
         let control = io.start_with_config(app.into()).await;
+        Self::with_control(remote, dir, app, io, control).await
+    }
+
+    async fn with_control(
+        remote: bool,
+        dir: tempfile::TempDir,
+        app: &AppConfig,
+        io: Arc<Harness>,
+        control: deskdive::control::ControlHandle,
+    ) -> Self {
         let server = DaemonServer::new(
             control.clone(),
             Arc::new(FakeOverlay::new()),
@@ -95,9 +109,13 @@ impl Fixture {
     }
 
     async fn confirm(&self, review_id: u64) -> ResultMsg {
+        self.confirm_within(review_id, Duration::from_secs(3)).await
+    }
+
+    async fn confirm_within(&self, review_id: u64, timeout: Duration) -> ResultMsg {
         let mut outcomes = self.server.control().review_outcomes();
         self.io.confirm(review_id);
-        let (id, result) = tokio::time::timeout(Duration::from_secs(3), outcomes.recv())
+        let (id, result) = tokio::time::timeout(timeout, outcomes.recv())
             .await
             .unwrap()
             .unwrap();
@@ -131,6 +149,130 @@ fn block() -> Update {
         ])
         .unwrap(),
     )
+}
+
+async fn register(host: &dyn ExternalHost) -> HostCapabilities {
+    let ExternalReply::Registered(caps) =
+        host.request(ExternalRequest::RegisterClient).await.unwrap()
+    else {
+        panic!("expected host capabilities")
+    };
+    caps
+}
+
+async fn observe_view(
+    host: &dyn ExternalHost,
+    client: ClientId,
+) -> (deskdive::host::HostObservation, ObservationViewport) {
+    let ExternalReply::Image {
+        result: ObserveResult::Full(image),
+        viewport,
+    } = host
+        .request(ExternalRequest::Observe {
+            client,
+            include_image: true,
+            monitor_id: None,
+            roi: None,
+            max_size: None,
+            since_observation_id: None,
+        })
+        .await
+        .unwrap()
+    else {
+        panic!("expected a full observation and viewport")
+    };
+    assert_eq!(image.observation_id, viewport.source.observation_id.get());
+    assert_eq!(image.bounds, viewport.source_bounds);
+    (image, viewport)
+}
+
+#[tokio::test]
+async fn host_capabilities_negotiate_effective_operations_per_registered_client() {
+    use deskdive::surface::{GestureSet, SurfaceKind, frame::FrameFormat};
+
+    for remote in [false, true] {
+        let f = Fixture::start(remote, ExecutionMode::Standard).await;
+        let external = f.host.external().unwrap();
+        let caps = register(external).await;
+        let other = register(external).await;
+        assert_ne!(caps.client_scope, other.client_scope);
+        assert_ne!(caps.instance_id, uuid::Uuid::nil());
+        assert_eq!(other, caps.for_client(other.client_scope));
+
+        let access = f
+            .server
+            .control()
+            .observation_access(caps.client_scope)
+            .await
+            .unwrap();
+        assert_eq!(caps.surface.kind, SurfaceKind::Native);
+        assert_eq!(
+            caps.surface.binding_generation,
+            access.binding.reference.binding_generation
+        );
+        // The frozen Harness supports ordinary input but has no Hold backend.
+        assert_eq!(
+            caps.surface.gestures,
+            GestureSet {
+                r#move: true,
+                click: true,
+                drag: true,
+                scroll: true,
+                key: true,
+                text: true,
+                hold: false,
+            }
+        );
+        assert_eq!(caps.surface.max_hold_ms, 0);
+        assert_eq!(caps.surface.frame_formats, [FrameFormat::Jpeg]);
+        assert!(caps.surface.regions.is_empty());
+        assert!(caps.operations.observe && caps.operations.crop && caps.operations.annotate);
+        assert!(caps.operations.act && caps.operations.release && caps.operations.get_result);
+        assert!(caps.operations.external_turn);
+        assert!(caps.intervention && caps.confirmation && caps.preflight);
+        assert!(caps.action_admission && caps.text_entry);
+        f.server
+            .control()
+            .set_execution_mode(ExecutionMode::Guide)
+            .await
+            .unwrap();
+        assert!(!register(external).await.action_admission);
+        f.server
+            .control()
+            .set_execution_mode(ExecutionMode::Standard)
+            .await
+            .unwrap();
+        assert!(register(external).await.action_admission);
+        let wire = serde_json::to_value(&caps).unwrap();
+        assert!(wire["operations"]["semantic_only"].is_boolean());
+        assert_eq!(
+            serde_json::from_value::<HostCapabilities>(wire).unwrap(),
+            caps
+        );
+
+        if remote {
+            // A registration cannot be used with a stale endpoint nonce.
+            let stale = f
+                .client
+                .request(IpcRequest::External(deskdive::daemon::ExternalIpcRequest {
+                    nonce: uuid::Uuid::nil(),
+                    request: ExternalRequest::GetResult {
+                        client: caps.client_scope,
+                        request_id: RequestId(1),
+                    },
+                }))
+                .await
+                .unwrap();
+            assert!(matches!(
+                stale,
+                IpcResponse::Error { code, .. } if code == "protocol_mismatch"
+            ));
+        }
+        assert_eq!(f.host.status().await.unwrap().grant_owner, None);
+        assert_eq!(f.io.captures.load(Ordering::Relaxed), 0);
+        assert!(f.io.applied.lock().unwrap().is_empty());
+        f.close().await;
+    }
 }
 
 #[test]
@@ -320,6 +462,9 @@ async fn applied_receipts_distinguish_verification_and_lost_post_capture() {
 async fn mode_ceiling_distinguishes_plan_block_failure_and_real_steps() {
     for remote in [false, true] {
         let f = Fixture::start(remote, ExecutionMode::Guide).await;
+        let caps = register(f.host.external().unwrap()).await;
+        assert!(caps.operations.annotate);
+        assert!(!caps.action_admission);
         assert!(matches!(
             f.submit(type_once()).await,
             SubmissionOutcome::Rejected(Rejection::Failed(_))
@@ -327,6 +472,7 @@ async fn mode_ceiling_distinguishes_plan_block_failure_and_real_steps() {
         assert!(f.io.applied.lock().unwrap().is_empty());
         f.close().await;
         let f = Fixture::start(remote, ExecutionMode::DryRun).await;
+        assert!(!register(f.host.external().unwrap()).await.action_admission);
         assert!(
             matches!(f.submit(type_once()).await, SubmissionOutcome::Planned(plan) if plan.observation_id.is_some())
         );
@@ -434,7 +580,11 @@ async fn ipc_still_notice_follows_the_review_and_actual_save_without_exporting_m
         if !success {
             std::fs::remove_dir(&stills).unwrap();
         }
-        let result = f.confirm(f.io.last_review().review_id).await;
+        // This path includes a real PNG write and fsync, unlike fake input
+        // dispatch. Allow the IPC deadline for the disk-backed outcome.
+        let result = f
+            .confirm_within(f.io.last_review().review_id, Duration::from_secs(15))
+            .await;
         assert_eq!(matches!(result, ResultMsg::StillExported { .. }), success);
         assert_eq!(
             snapshot().await["still_export"],
@@ -619,6 +769,329 @@ async fn timeout_leaves_execution_uncertain_without_retrying_or_starting_an_owne
         IpcResponse::Status(_)
     ));
     f.close().await;
+}
+
+#[tokio::test]
+async fn concurrent_duplicate_mutations_share_one_dispatch_and_conflicts_preserve_the_result() {
+    for remote in [false, true] {
+        let f = Fixture::start(remote, ExecutionMode::Standard).await;
+        let external = f.host.external().unwrap();
+        let client = register(external).await.client_scope;
+        let begin = ExternalRequest::BeginTurn {
+            client,
+            request_id: RequestId(1),
+        };
+        let begun = external.request(begin.clone()).await.unwrap();
+        let ExternalReply::Result(RequestState::Begun(origin)) = &begun else {
+            panic!("expected a fresh ExternalTurn")
+        };
+        assert_eq!(external.request(begin).await.unwrap(), begun);
+        assert_eq!(f.host.status().await.unwrap().grant_owner, None);
+        let (_, viewport) = observe_view(external, client).await;
+        let request_id = RequestId(2);
+        let request = ExternalRequest::Act {
+            client,
+            request_id,
+            action: ActRequest {
+                observation: viewport.source,
+                coordinates: CoordinateSpace::SourceNormalized,
+                action: ExternalAction::Update(type_once()),
+                options: SubmitOptions::default(),
+            },
+        };
+        let mut conflict = request.clone();
+        let ExternalRequest::Act { action, .. } = &mut conflict else {
+            unreachable!()
+        };
+        action.action = ExternalAction::Update(Update::Ready(Action::Text("changed".into())));
+        let lookup = ExternalRequest::GetResult { client, request_id };
+        let gate = f.io.actuator.lock().await;
+        let duplicate = async {
+            let in_flight = loop {
+                let state = external.request(lookup.clone()).await.unwrap();
+                match state {
+                    ExternalReply::Result(RequestState::InFlight(_)) => break state,
+                    ExternalReply::Result(
+                        RequestState::Pending
+                        | RequestState::Refused(RefusalCode::ResultUnavailable),
+                    ) => tokio::task::yield_now().await,
+                    _ => panic!("expected pending dispatch, got {state:?}"),
+                }
+            };
+            assert_eq!(
+                f.host.status().await.unwrap().grant_owner,
+                Some(GrantOwner::Mcp)
+            );
+            // The first submission cannot settle until its actuator is released.
+            assert_eq!(external.request(request.clone()).await.unwrap(), in_flight);
+            assert_eq!(
+                external.request(conflict.clone()).await.unwrap(),
+                ExternalReply::Result(RequestState::Refused(RefusalCode::IdempotencyConflict))
+            );
+            assert_eq!(external.request(lookup.clone()).await.unwrap(), in_flight);
+            assert!(f.io.applied.lock().unwrap().is_empty());
+            drop(gate);
+        };
+        let (first, ()) = tokio::time::timeout(Duration::from_secs(3), async {
+            tokio::join!(external.request(request.clone()), duplicate)
+        })
+        .await
+        .expect("a duplicate must return while the original is in flight");
+        let first = first.unwrap();
+        assert!(
+            matches!(&first, ExternalReply::Result(RequestState::Submitted(reply))
+                if matches!(reply.outcome, SubmissionOutcome::Applied { .. })),
+            "{first:?}"
+        );
+        assert_eq!(external.request(lookup.clone()).await.unwrap(), first);
+        let (_, fresh) = observe_view(external, client).await;
+        assert_ne!(fresh.source, viewport.source);
+        // Replay uses the original canonical observation, even after a new delivery.
+        assert_eq!(external.request(request).await.unwrap(), first);
+        assert_eq!(
+            external.request(conflict).await.unwrap(),
+            ExternalReply::Result(RequestState::Refused(RefusalCode::IdempotencyConflict))
+        );
+        assert_eq!(external.request(lookup).await.unwrap(), first);
+        assert_eq!(
+            f.io.applied.lock().unwrap().as_slice(),
+            &[(
+                viewport.source.observation_id.get(),
+                deskdive::desktop::Primitive::Text("once".into())
+            )]
+        );
+        assert_eq!(f.host.status().await.unwrap().grant_owner, None);
+        assert_eq!(
+            external
+                .request(ExternalRequest::Finish {
+                    client,
+                    request_id: RequestId(3),
+                    turn_id: origin.turn_id,
+                })
+                .await
+                .unwrap(),
+            ExternalReply::Result(RequestState::Completed)
+        );
+        f.close().await;
+    }
+}
+
+#[tokio::test]
+async fn lost_correlated_ipc_reply_is_recovered_by_get_result_without_recapture_or_redispatch() {
+    use std::sync::atomic::AtomicUsize;
+
+    struct DropActReply {
+        client: Arc<LocalIpcClient>,
+        submissions: AtomicUsize,
+    }
+    impl DaemonIpc for DropActReply {
+        fn request(
+            &self,
+            request: IpcRequest,
+        ) -> futures::future::BoxFuture<'_, std::io::Result<IpcResponse>> {
+            Box::pin(async move {
+                let act = matches!(
+                    request,
+                    IpcRequest::External(deskdive::daemon::ExternalIpcRequest {
+                        request: ExternalRequest::Act { .. },
+                        ..
+                    })
+                );
+                let reply = self.client.request(request).await?;
+                if act {
+                    assert!(matches!(
+                        reply,
+                        IpcResponse::External(ExternalReply::Result(RequestState::Submitted(_)))
+                    ));
+                    self.submissions.fetch_add(1, Ordering::Relaxed);
+                    return Err(std::io::ErrorKind::UnexpectedEof.into());
+                }
+                Ok(reply)
+            })
+        }
+    }
+
+    let f = Fixture::start(true, ExecutionMode::Standard).await;
+    let peer = Arc::new(DropActReply {
+        client: f.client.clone(),
+        submissions: AtomicUsize::new(0),
+    });
+    let host = IpcHost::new(peer.clone());
+    let external = host.external().unwrap();
+    let client = register(external).await.client_scope;
+    let (_, before) = observe_view(external, client).await;
+    let request_id = RequestId(1);
+    let action = ExternalRequest::Act {
+        client,
+        request_id,
+        action: ActRequest {
+            observation: before.source,
+            coordinates: CoordinateSpace::SourceNormalized,
+            action: ExternalAction::Update(point_scroll()),
+            options: SubmitOptions {
+                post_action: PostAction::Automatic,
+                return_observation: true,
+            },
+        },
+    };
+    assert!(matches!(
+        external.request(action.clone()).await,
+        Err(HostError::Unavailable(reason)) if reason.contains("Outcome unknown")
+    ));
+    assert_eq!(peer.submissions.load(Ordering::Relaxed), 1);
+    let lookup = ExternalRequest::GetResult { client, request_id };
+    let settled = external.request(lookup.clone()).await.unwrap();
+    let ExternalReply::Result(RequestState::Submitted(reply)) = &settled else {
+        panic!("lost reply must retain the original outcome: {settled:?}")
+    };
+    let SubmissionOutcome::Applied {
+        receipt,
+        verification: Assessment::Evidence(Verdict::Confirmed { .. }),
+    } = &reply.outcome
+    else {
+        panic!("expected verified application: {reply:?}")
+    };
+    let post = reply
+        .observation
+        .as_ref()
+        .expect("retained inline observation");
+    assert_eq!(post.observation_id, before.source.observation_id.get() + 1);
+    assert_eq!(receipt.observation_id, post.observation_id);
+    assert_eq!(
+        f.host.status().await.unwrap().observation_id,
+        Some(post.observation_id)
+    );
+    assert!(image::load_from_memory(&post.image).is_ok());
+    // Another short-lived IPC request sees the same record, without replaying
+    // the action or acquiring another image to recreate its response.
+    assert_eq!(
+        f.host.external().unwrap().request(lookup).await.unwrap(),
+        settled
+    );
+    assert_eq!(
+        f.host.external().unwrap().request(action).await.unwrap(),
+        settled
+    );
+    assert_eq!(f.io.captures.load(Ordering::Relaxed), 2);
+    assert_eq!(f.io.checks.lock().unwrap().len(), 1);
+    assert_eq!(f.io.applied.lock().unwrap().len(), 1);
+    assert_eq!(peer.submissions.load(Ordering::Relaxed), 1);
+    assert_eq!(f.host.status().await.unwrap().grant_owner, None);
+    f.close().await;
+}
+
+#[tokio::test]
+async fn release_all_needs_no_client_registration_and_settles_an_active_hold_early() {
+    use deskdive::{
+        control::{HeldGroup, HeldKeys, HoldSpec, start_control},
+        desktop::FakeDesktop,
+        models::routing::{RoutingConfig, build_models},
+    };
+
+    for remote in [false, true] {
+        let mut app = AppConfig::default();
+        app.control.max_hold_ms = 1000;
+        let io = Arc::new(Harness::default());
+        let desktop = Arc::new(FakeDesktop::new());
+        let control = start_control(
+            (&app).into(),
+            desktop.clone(),
+            io.clone(),
+            None,
+            build_models(&RoutingConfig::default()).unwrap(),
+        )
+        .await
+        .unwrap();
+        let f =
+            Fixture::with_control(remote, tempfile::tempdir().unwrap(), &app, io, control).await;
+        let external = f.host.external().unwrap();
+        let caps = register(external).await;
+        let client = caps.client_scope;
+        assert!(caps.surface.gestures.hold && caps.operations.release);
+        assert_eq!(caps.surface.max_hold_ms, 1000);
+        let ExternalReply::Result(RequestState::Begun(origin)) = external
+            .request(ExternalRequest::BeginTurn {
+                client,
+                request_id: RequestId(1),
+            })
+            .await
+            .unwrap()
+        else {
+            panic!("expected ExternalTurn")
+        };
+        let (_, viewport) = observe_view(external, client).await;
+        let request_id = RequestId(2);
+        let hold = ExternalRequest::Act {
+            client,
+            request_id,
+            action: ActRequest {
+                observation: viewport.source,
+                coordinates: CoordinateSpace::SourceNormalized,
+                action: ExternalAction::Hold(HoldSpec {
+                    duration_ms: 1000.try_into().unwrap(),
+                    inputs: HeldGroup::Keys {
+                        keys: HeldKeys::One(["a".into()]),
+                        modifier: None,
+                    },
+                }),
+                options: SubmitOptions::default(),
+            },
+        };
+        // Use a Host that never registered a client or received a step reference.
+        let emergency: Box<dyn Host> = if remote {
+            Box::new(IpcHost::new(f.client.clone()))
+        } else {
+            Box::new(LocalHost::new(f.server.control().clone()))
+        };
+        let release = async {
+            while desktop.held_keys().is_empty() {
+                tokio::task::yield_now().await;
+            }
+            assert_eq!(desktop.held_keys(), ["a"]);
+            assert_eq!(
+                emergency
+                    .external()
+                    .unwrap()
+                    .request(ExternalRequest::ReleaseAll)
+                    .await
+                    .unwrap(),
+                ExternalReply::Acknowledged
+            );
+        };
+        let (settled, ()) = tokio::time::timeout(Duration::from_millis(750), async {
+            tokio::join!(external.request(hold), release)
+        })
+        .await
+        .expect("ReleaseAll must settle before the 1000 ms Hold deadline");
+        let settled = settled.unwrap();
+        assert!(
+            matches!(&settled, ExternalReply::Result(RequestState::Submitted(reply))
+                if matches!(reply.outcome, SubmissionOutcome::Applied { .. })),
+            "{settled:?}"
+        );
+        assert!(desktop.held_keys().is_empty());
+        assert!(desktop.held_buttons().is_empty());
+        assert_eq!(f.host.status().await.unwrap().grant_owner, None);
+        assert_eq!(
+            external
+                .request(ExternalRequest::GetResult { client, request_id })
+                .await
+                .unwrap(),
+            settled
+        );
+        assert_eq!(
+            external
+                .request(ExternalRequest::Finish {
+                    client,
+                    request_id: RequestId(3),
+                    turn_id: origin.turn_id,
+                })
+                .await
+                .unwrap(),
+            ExternalReply::Result(RequestState::Completed)
+        );
+        f.close().await;
+    }
 }
 
 #[test]
@@ -1039,6 +1512,227 @@ async fn monitor_roi_ignores_outside_pixels_but_invalidates_on_pointer_or_scale_
     assert_ne!(updated.topology_hash, token.topology_hash);
     assert_eq!(host.jpeg_encodes(), 3);
     host.stop().await.unwrap();
+}
+
+#[tokio::test]
+async fn retained_crop_after_downscaling_uses_the_original_region_seam() {
+    use fixtures::{Path, Rig, adapter, models};
+
+    let wire = adapter::WireAdapter::launch(Default::default(), false, false).await;
+    let mut app = fixtures::app(ExecutionMode::Standard);
+    app.surface.source = deskdive::config::SurfaceSource::External;
+    app.surface.external = Some(wire.settings.clone());
+    let io = Arc::new(Harness::default());
+    let rig = Rig::start(
+        Path::Local,
+        app,
+        wire.desktop.clone(),
+        io.clone(),
+        io.clone(),
+        models(&io),
+    )
+    .await;
+    let client = rig.register().await.client_scope;
+    let ExternalReply::Image { viewport: full, .. } = rig
+        .request(ExternalRequest::Observe {
+            client,
+            include_image: true,
+            monitor_id: None,
+            roi: None,
+            max_size: Some((360, 180)),
+            since_observation_id: None,
+        })
+        .await
+    else {
+        panic!()
+    };
+    assert_eq!(full.source_raster, (1440, 16));
+    assert_eq!(full.delivered_raster, (360, 4));
+    let captures = wire.count("capture");
+    let roi = Rect {
+        x: adapter::BOUNDS.x + 717,
+        y: adapter::BOUNDS.y + 3,
+        width: 8,
+        height: 5,
+    };
+    let ExternalReply::Image {
+        result: ObserveResult::Full(image),
+        viewport,
+    } = rig
+        .request(ExternalRequest::Crop {
+            client,
+            source: full.source,
+            roi,
+            max_size: None,
+        })
+        .await
+    else {
+        panic!()
+    };
+    assert_eq!(wire.count("capture"), captures);
+    assert_eq!(viewport.source, full.source);
+    assert_eq!(viewport.regions, adapter::regions(false));
+    assert_eq!(
+        viewport.crop,
+        Rect {
+            x: 717,
+            y: 3,
+            ..roi
+        }
+    );
+    assert_eq!(viewport.delivered_raster, (8, 5));
+    let pixels = image::load_from_memory(&image.image).unwrap().to_luma8();
+    assert_eq!(pixels.dimensions(), viewport.delivered_raster);
+    for (x, region) in [(2, 0), (3, 1)] {
+        let point = viewport.to_source_pixel((x, 0)).unwrap();
+        assert!(viewport.regions[region].contains(point.0 - adapter::BOUNDS.x, 3));
+        assert_eq!(pixels.get_pixel(x as u32, 0)[0] > 128, region == 1);
+    }
+    rig.close().await;
+}
+
+#[tokio::test]
+async fn derived_view_preserves_prescaled_geometry_and_rejects_foreign_or_stale_handles() {
+    for remote in [false, true] {
+        let f = Fixture::start(remote, ExecutionMode::Standard).await;
+        let external = f.host.external().unwrap();
+        let client = register(external).await.client_scope;
+        let other = register(external).await.client_scope;
+        let (image, full) = observe_view(external, client).await;
+        let bounds = Rect {
+            x: -20,
+            y: 10,
+            width: 640,
+            height: 480,
+        };
+        assert_eq!(full.source_bounds, bounds);
+        assert_eq!(full.source_raster, (64, 48));
+        assert_eq!(full.delivered_raster, (64, 48));
+        assert_eq!(
+            full.crop,
+            Rect {
+                x: 0,
+                y: 0,
+                width: 64,
+                height: 48,
+            }
+        );
+        assert_eq!(image::load_from_memory(&image.image).unwrap().width(), 64);
+
+        // The virtual ROI cuts through both edges of the pre-scaled raster.
+        let crop = |client| ExternalRequest::Crop {
+            client,
+            source: full.source,
+            roi: Rect {
+                x: -15,
+                y: 25,
+                width: 200,
+                height: 90,
+            },
+            max_size: Some((10, 10)),
+        };
+        assert!(matches!(
+            external.request(crop(other)).await,
+            Err(HostError::Invalid(_))
+        ));
+        let ExternalReply::Image {
+            result: ObserveResult::Full(image),
+            viewport: derived,
+        } = external.request(crop(client)).await.unwrap()
+        else {
+            panic!("expected derived view")
+        };
+        assert_eq!(derived.source, full.source);
+        assert_eq!(derived.source_bounds, bounds);
+        assert_eq!(derived.source_raster, full.source_raster);
+        assert_eq!(derived.topology_revision, full.topology_revision);
+        assert_eq!(derived.layout_revision, full.layout_revision);
+        assert_ne!(derived.view_id, full.view_id);
+        assert_eq!(
+            derived.crop,
+            Rect {
+                x: 0,
+                y: 1,
+                width: 21,
+                height: 10,
+            }
+        );
+        assert_eq!(derived.delivered_raster, (10, 5));
+        assert_eq!(
+            image::load_from_memory(&image.image)
+                .unwrap()
+                .to_rgb8()
+                .dimensions(),
+            derived.delivered_raster
+        );
+        assert_eq!(derived.to_source_pixel((0, 0)).unwrap(), (-20, 20));
+        assert_eq!(derived.to_source_pixel((9, 4)).unwrap(), (183, 112));
+        assert_eq!(derived.to_view_pixel((183, 112)).unwrap(), (9, 4));
+        assert!(derived.to_view_pixel((619, 489)).is_err());
+        assert_eq!(image.observation_id, full.source.observation_id.get());
+        assert_eq!(f.io.captures.load(Ordering::Relaxed), 1);
+        assert_eq!(
+            f.host.status().await.unwrap().observation_id,
+            Some(image.observation_id)
+        );
+
+        let move_to_corner = |client, request_id, view, return_observation| ExternalRequest::Act {
+            client,
+            request_id: RequestId(request_id),
+            action: ActRequest {
+                observation: full.source,
+                coordinates: CoordinateSpace::ViewNormalized(view),
+                action: ExternalAction::Update(Update::Ready(Action::Move {
+                    target: deskdive::models::Target::Point(deskdive::desktop::NormPoint {
+                        x: 1.0,
+                        y: 1.0,
+                    }),
+                })),
+                options: SubmitOptions {
+                    post_action: PostAction::ClientManaged,
+                    return_observation,
+                },
+            },
+        };
+        for request in [
+            move_to_corner(other, 1, derived.view_id, false),
+            move_to_corner(client, 1, full.view_id, false),
+        ] {
+            assert_eq!(
+                external.request(request).await.unwrap(),
+                ExternalReply::Result(RequestState::Refused(RefusalCode::StaleContext))
+            );
+        }
+        let rejected = external
+            .request(move_to_corner(client, 2, derived.view_id, true))
+            .await;
+        // IPC v2 forwards the invalid_request class rather than the local
+        // diagnostic text. MCP exposes the precise crop diagnostic itself.
+        assert!(
+            matches!(&rejected, Err(HostError::Invalid(reason)) if remote || reason.contains("After a crop")),
+            "{rejected:?}"
+        );
+        assert!(f.io.applied.lock().unwrap().is_empty());
+        assert_eq!(f.io.captures.load(Ordering::Relaxed), 1);
+        let reply = external
+            .request(move_to_corner(client, 2, derived.view_id, false))
+            .await
+            .unwrap();
+        assert!(
+            matches!(reply, ExternalReply::Result(RequestState::Submitted(reply))
+                if matches!(reply.outcome, SubmissionOutcome::Applied { .. })),
+            "view-relative action must be admitted"
+        );
+        {
+            let applied = f.io.applied.lock().unwrap();
+            let [(id, deskdive::desktop::Primitive::Move { point })] = applied.as_slice() else {
+                panic!("expected one move, got {applied:?}")
+            };
+            assert_eq!(*id, full.source.observation_id.get());
+            assert_eq!(point.to_pixel(bounds).unwrap(), (183, 112));
+        }
+        f.close().await;
+    }
 }
 
 fn point_scroll() -> Update {

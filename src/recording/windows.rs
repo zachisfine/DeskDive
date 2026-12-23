@@ -1027,7 +1027,7 @@ impl Capture {
             Ok(capture) => Ok(Self::Wgc(capture)),
             Err(e) if matches!(e.code, Code::PermissionDenied | Code::CleanUnsupported) => Err(e),
             Err(e) => {
-                tracing::info!("Windows Graphics Capture unavailable ({e}), using GDI BitBlt");
+                tracing::info!(kind = ?e.code, "wgc_fallback_gdi");
                 let gdi = Gdi::new(area)?;
                 gdi.read(area, pixels, include_hud)?;
                 Ok(Self::Gdi(gdi))
@@ -1159,7 +1159,7 @@ fn record(
             (sink, mode)
         }
         Err(e) if e.code == Code::EncoderFailed => {
-            tracing::info!("Media Foundation hardware negotiation failed ({e}), retrying software");
+            tracing::info!(kind = ?e.code, "encoder_fallback_software");
             (Sink::video(&mf, &path, area, false)?, "software fallback")
         }
         Err(e) => return Err(e),
@@ -1258,10 +1258,13 @@ fn record(
                 .as_ref()
                 .is_err_and(|e| e.code == Code::CleanUnsupported));
     let has_audio = if let (true, Some(track)) = (keep, sound) {
-        track.mux(&mf, &path, &audio, &movie).inspect_err(|error| {
-            tracing::warn!(%error, "Media Foundation audio mux failed, keeping video-only recording");
-            status.send_modify(|s| s.has_audio = false);
-        }).is_ok()
+        track
+            .mux(&mf, &path, &audio, &movie)
+            .inspect_err(|error| {
+                tracing::warn!(kind = ?error.code, "audio_mux_failed");
+                status.send_modify(|s| s.has_audio = false);
+            })
+            .is_ok()
     } else {
         false
     };

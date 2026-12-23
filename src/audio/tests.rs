@@ -2,6 +2,30 @@ use super::*;
 use futures::StreamExt;
 
 #[tokio::test]
+async fn mock_precision_requires_an_explicit_device_position() {
+    use crate::models::{OutputId, brain::history::EpochId};
+
+    let audio = MockAudio::new();
+    let key = PlaybackKey {
+        epoch: EpochId(1),
+        output_id: OutputId(2),
+    };
+    assert_eq!(audio.playback_precision(), PlaybackPrecision::Unknown);
+    audio.play_keyed_24k(key, vec![0; 480]).await.unwrap();
+    assert_eq!(audio.playback_precision(), PlaybackPrecision::Unknown);
+    for precision in [PlaybackPrecision::Estimated, PlaybackPrecision::Confirmed] {
+        audio.set_playback_position(Some(PlaybackPosition {
+            key,
+            samples: 160,
+            precision,
+        }));
+        assert_eq!(audio.playback_precision(), precision);
+    }
+    audio.flush_playback().await.unwrap();
+    assert_eq!(audio.playback_precision(), PlaybackPrecision::Unknown);
+}
+
+#[tokio::test]
 async fn mock_retains_capture_during_barge_in_and_allows_replay() {
     let audio = MockAudio::new();
     let mut capture = audio.capture_16k();

@@ -193,7 +193,7 @@ impl SessionMemory {
         self.push(MemoryRecord::from_line(line))
     }
 
-    pub(in crate::models) fn from_summary(summary: &str) -> Self {
+    pub(crate) fn from_summary(summary: &str) -> Self {
         let mut memory = Self::default();
         for line in summary.lines() {
             memory.append(line.into());
@@ -202,8 +202,15 @@ impl SessionMemory {
     }
 
     /// Record positions can shift when the old epoch compacts while draining.
-    pub(in crate::models) fn watermark(&self) -> usize {
+    pub(crate) fn watermark(&self) -> usize {
         self.next_sequence
+    }
+
+    pub(crate) fn lines_since(&self, watermark: usize) -> impl Iterator<Item = &str> {
+        self.records
+            .iter()
+            .filter(move |r| r.sequence >= watermark)
+            .map(|r| r.text.as_str())
     }
 
     /// An external prefix replaces the history known at flush time. Preserve
@@ -213,13 +220,12 @@ impl SessionMemory {
         snapshot: &mut Arc<EpochSnapshot>,
         watermark: Option<usize>,
     ) -> Self {
-        let mut folded = if snapshot.summary.is_empty() && !self.records.is_empty() {
-            let preserved = Self::from_summary(&self.summary());
-            Arc::make_mut(snapshot).summary = preserved.summary();
-            preserved
-        } else {
-            Self::from_summary(&snapshot.summary)
-        };
+        if snapshot.summary.is_empty() {
+            // The live fold already includes every retained post-flush commit.
+            Arc::make_mut(snapshot).summary = self.summary();
+            return Self::from_summary(&snapshot.summary);
+        }
+        let mut folded = Self::from_summary(&snapshot.summary);
         if let Some(watermark) = watermark
             && watermark != self.watermark()
         {
@@ -331,15 +337,22 @@ impl StagedTurn {
                 result: ResultMsg::Failed(reason),
                 ..
             } if reason == crate::control::STILL_EXPORT_UNAVAILABLE => return,
+            BrainInput::ToolResult {
+                result: ResultMsg::Verified(evidence),
+                ..
+            } => {
+                let verdict = match evidence.verdict {
+                    Verdict::Confirmed { .. } => "confirmed",
+                    Verdict::Contradicted { .. } => "contradicted",
+                    Verdict::Uncertain { .. } => "uncertain",
+                };
+                (RecordKind::Other, format!("you: {verdict}"))
+            }
             BrainInput::ToolResult { result, .. } => {
                 let payload = result.wire_payload();
                 let status = payload["status"].as_str().unwrap_or("unknown");
                 match result {
                     ResultMsg::Executed { .. }
-                    | ResultMsg::Verified(crate::control::Evidence {
-                        verdict: Verdict::Confirmed { .. },
-                        ..
-                    })
                     | ResultMsg::Block(crate::control::BlockOutcome::Completed { .. }) => (
                         RecordKind::CompletedOutcome,
                         format!("{} {status}", MemoryRecord::DONE),
@@ -506,8 +519,7 @@ pub(in crate::models) struct HttpEpoch {
     observed_mode: Option<ExecutionMode>,
     observed_memory: Option<(bool, MemoryProfileId)>,
     snapshot: Option<Arc<EpochSnapshot>>,
-    replacement: Option<(EpochRotation, Arc<EpochSnapshot>)>,
-    flush_watermark: Option<usize>,
+    replacement: Option<(EpochRotation, Arc<EpochSnapshot>, usize)>,
     delivery: Option<FrameDelivery>,
     folded: SessionMemory,
     staged: StagedTurn,
@@ -515,7 +527,15 @@ pub(in crate::models) struct HttpEpoch {
 }
 
 impl HttpEpoch {
-    fn id(&self) -> PromptEpoch {
+    pub(in crate::models) fn pending_rotation(&self) -> Option<EpochRotation> {
+        self.replacement.as_ref().map(|(rotation, ..)| *rotation)
+    }
+
+    pub(in crate::models) fn retire_rotation(&mut self) -> bool {
+        self.replacement.take().is_some()
+    }
+
+    pub(in crate::models) fn id(&self) -> PromptEpoch {
         PromptEpoch {
             connection_id: ConnectionId(1),
             prompt_epoch: EpochId(self.number.max(1)),
@@ -530,7 +550,10 @@ impl HttpEpoch {
             .max(self.observed_mode.unwrap_or_default())
     }
 
-    async fn announce(&self, events: &Events<BrainEvent>) -> Result<(), ModelError> {
+    pub(in crate::models) async fn announce(
+        &self,
+        events: &Events<BrainEvent>,
+    ) -> Result<(), ModelError> {
         let PromptEpoch {
             connection_id,
             prompt_epoch,
@@ -543,7 +566,15 @@ impl HttpEpoch {
             .await
     }
 
-    fn install(&mut self, ctx: &Ctx, snapshot: Arc<EpochSnapshot>, mut folded: SessionMemory) {
+    /// Install a complete projection at a drained boundary. Committed items
+    /// are immutable until the next installation. Returns whether an installed
+    /// epoch was replaced.
+    pub(in crate::models) fn install(
+        &mut self,
+        ctx: &Ctx,
+        snapshot: Arc<EpochSnapshot>,
+        mut folded: SessionMemory,
+    ) -> bool {
         self.prefix = snapshot.reference_prefix();
         self.observed_mode = Some(ctx.execution_mode);
         // Flush and rotate may arrive on different streams. Identify the
@@ -554,10 +585,9 @@ impl HttpEpoch {
         });
         folded.events = 0;
         self.folded = folded;
-        self.snapshot = Some(snapshot);
         self.replacement = None;
-        self.flush_watermark = None;
         self.number += 1;
+        self.snapshot.replace(snapshot).is_some()
     }
 
     /// Returns true when the caller must discard the retired transcript.
@@ -594,8 +624,7 @@ impl HttpEpoch {
             {
                 return Err(ModelError::Config("Memory profile mismatch".into()));
             }
-            self.flush_watermark = Some(self.folded.watermark());
-            self.replacement = Some((*rotation, replacement.clone()));
+            self.replacement = Some((*rotation, replacement.clone(), self.folded.watermark()));
             self.announce(events).await?;
             if idle {
                 events.emit(BrainEvent::BarrierReady(*rotation)).await?;
@@ -603,18 +632,11 @@ impl HttpEpoch {
             return Ok(false);
         }
         if let BrainInput::RotateEpoch(rotation) = item {
-            if !idle
-                || !self
-                    .replacement
-                    .as_ref()
-                    .is_some_and(|(r, _)| r == rotation)
-            {
+            if !idle || self.pending_rotation() != Some(*rotation) {
                 return Ok(false);
             }
-            let (_, mut replacement) = self.replacement.take().unwrap();
-            let folded = self
-                .folded
-                .replacement(&mut replacement, self.flush_watermark);
+            let (_, mut replacement, watermark) = self.replacement.take().unwrap();
+            let folded = self.folded.replacement(&mut replacement, Some(watermark));
             self.number = self.number.max(1);
             self.install(ctx, replacement, folded);
         } else if self.snapshot.is_none() {
@@ -668,8 +690,8 @@ impl HttpEpoch {
 
     pub async fn finished(&self, events: &Events<BrainEvent>) -> Result<(), ModelError> {
         events.emit(BrainEvent::Finished).await?;
-        if let Some((rotation, _)) = &self.replacement {
-            events.emit(BrainEvent::BarrierReady(*rotation)).await?;
+        if let Some(rotation) = self.pending_rotation() {
+            events.emit(BrainEvent::BarrierReady(rotation)).await?;
         }
         Ok(())
     }

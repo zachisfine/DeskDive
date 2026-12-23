@@ -1389,6 +1389,7 @@ async fn priced_turns_persist_individual_costs_and_replayable_click_history() {
     });
     let ledger = Arc::new(JsonlLedger::new(dir.path().join("telemetry")).unwrap());
     let runtime = ControlRuntime {
+        voice_output: None,
         pricing: Some(Arc::new(|u| quote_micro_usd("openai", "gpt-4o", &u))),
         telemetry: Some((
             ledger.clone() as Arc<dyn TelemetrySink>,
@@ -2717,6 +2718,74 @@ time.sleep(30)
 }
 
 #[tokio::test]
+async fn visible_hud_without_capture_exclusion_cannot_offer_frame_tap() {
+    use deskdive::{control::start_control, desktop::*, models::routing::build_models};
+    use futures::{future::BoxFuture, stream::BoxStream};
+    use tokio_util::sync::CancellationToken;
+
+    struct CaptureOnly(FakeDesktop);
+    impl DesktopBackend for CaptureOnly {
+        fn capabilities(&self) -> Capabilities {
+            Capabilities {
+                capture_exclusion: false,
+                input_injection: false,
+                ..self.0.capabilities()
+            }
+        }
+        fn observe(
+            &self,
+            request: CaptureRequest,
+        ) -> BoxFuture<'_, Result<Observation, DesktopError>> {
+            self.0.observe(request)
+        }
+        fn events(&self) -> BoxStream<'static, Result<InputEvent, DesktopError>> {
+            self.0.events()
+        }
+        fn apply(
+            &self,
+            _: u64,
+            _: Primitive,
+            _: CancellationToken,
+        ) -> BoxFuture<'_, Result<Receipt, DesktopError>> {
+            unreachable!()
+        }
+        fn release_all_inputs(&self) -> BoxFuture<'_, Result<(), DesktopError>> {
+            self.0.release_all_inputs()
+        }
+    }
+    let dir = tempfile::tempdir().unwrap();
+    let mut app = AppConfig::default();
+    app.frame_tap.enabled = true;
+    let hud = Arc::new(FakeOverlay::new());
+    let control = start_control(
+        (&app).into(),
+        Arc::new(CaptureOnly(FakeDesktop::new())),
+        hud.clone(),
+        None,
+        build_models(&Default::default()).unwrap(),
+    )
+    .await
+    .unwrap();
+    let server = DaemonServer::new(
+        control,
+        hud,
+        dir.path().join("config.toml"),
+        &app,
+        JsonlLedger::new(dir.path().join("ledger")).unwrap(),
+    )
+    .unwrap();
+    let IpcResponse::Status(status) = server.request(IpcRequest::StatusCurrent).await else {
+        panic!()
+    };
+    let supervision = status.session.supervision.unwrap();
+    assert!(supervision.hud_visible);
+    assert_eq!(
+        serde_json::to_value(supervision).unwrap()["frame_tap"],
+        "unavailable"
+    );
+}
+
+#[tokio::test]
 async fn status_reports_live_voice_device_recovery_and_degraded_states() {
     use deskdive::audio::{AudioBackend, AudioError, MockAudio, Pcm, VoiceDeviceState};
     use futures::{future::BoxFuture, stream::BoxStream};
@@ -2772,6 +2841,589 @@ async fn status_reports_live_voice_device_recovery_and_degraded_states() {
             panic!("expected status response");
         };
         assert_eq!(status.voice_device, expected);
+    }
+}
+
+#[cfg(unix)]
+mod v05_ipc {
+    use super::*;
+    use deskdive::{
+        control::{
+            ControlStatus, InterventionKind, PauseCause, ProposalOrigin, RefusalCode, SessionState,
+        },
+        host::{
+            ActRequest, ClientId, ExternalAction, ExternalReply, ExternalRequest, HostError,
+            IpcHost, ObserveResult, RequestId, RequestState, SubmissionOutcome,
+        },
+        session_events::{SessionEvent, SessionFact},
+        surface::{ConnectionBinding, ConnectionScope, local::LocalListener},
+    };
+    use std::{sync::atomic::Ordering, time::Duration};
+    use tokio::{io::AsyncReadExt, net::UnixStream, task::JoinHandle, time::timeout};
+
+    struct Fixture {
+        _dir: tempfile::TempDir,
+        server: DaemonServer,
+        io: Arc<support::Harness>,
+        ipc: LocalIpcClient,
+        listener: JoinHandle<std::io::Result<()>>,
+    }
+
+    impl Fixture {
+        async fn start(app: &AppConfig) -> Self {
+            let dir = tempfile::tempdir_in("/tmp").unwrap();
+            let io = Arc::new(support::Harness::default());
+            let control = io.start_with_config(app.into()).await;
+            let server = DaemonServer::new(
+                control,
+                Arc::new(FakeOverlay::new()),
+                dir.path().join("config.toml"),
+                app,
+                JsonlLedger::new(dir.path().join("ledger")).unwrap(),
+            )
+            .unwrap();
+            let ipc = LocalIpcClient::new(dir.path().join("run/daemon.sock"))
+                .with_timeout(Duration::from_secs(3));
+            let listener = spawn_ipc_server(ipc.endpoint(), server.clone()).unwrap();
+            Self {
+                _dir: dir,
+                server,
+                io,
+                ipc,
+                listener,
+            }
+        }
+
+        async fn request(&self, nonce: uuid::Uuid, request: ExternalRequest) -> IpcResponse {
+            self.ipc
+                .request(IpcRequest::External(ExternalIpcRequest { nonce, request }))
+                .await
+                .unwrap()
+        }
+
+        async fn external(&self, request: ExternalRequest) -> ExternalReply {
+            let response = self.request(self.server.instance().nonce, request).await;
+            let IpcResponse::External(reply) = response else {
+                panic!("expected external reply: {response:?}");
+            };
+            reply
+        }
+
+        async fn register(&self) -> ClientId {
+            let ExternalReply::Registered(caps) =
+                self.external(ExternalRequest::RegisterClient).await
+            else {
+                panic!("expected client registration");
+            };
+            assert!(caps.operations.external_turn && caps.operations.get_result);
+            caps.client_scope
+        }
+
+        async fn begin(&self, client: ClientId) -> ProposalOrigin {
+            let reply = self
+                .external(ExternalRequest::BeginTurn {
+                    client,
+                    request_id: RequestId(1),
+                })
+                .await;
+            let ExternalReply::Result(RequestState::Begun(origin)) = reply else {
+                panic!("expected external turn: {reply:?}");
+            };
+            origin
+        }
+
+        async fn status(&self) -> ControlStatus {
+            let IpcResponse::Status(status) =
+                self.ipc.request(IpcRequest::StatusCurrent).await.unwrap()
+            else {
+                panic!("expected IPC status");
+            };
+            status.session
+        }
+
+        async fn get_result(&self, client: ClientId, id: u64) -> RequestState {
+            let ExternalReply::Result(result) = self
+                .external(ExternalRequest::GetResult {
+                    client,
+                    request_id: RequestId(id),
+                })
+                .await
+            else {
+                panic!("expected retained request state");
+            };
+            result
+        }
+
+        async fn finish(&self, client: ClientId, turn_id: u64, id: u64) {
+            assert_eq!(
+                self.external(ExternalRequest::Finish {
+                    client,
+                    request_id: RequestId(id),
+                    turn_id
+                })
+                .await,
+                ExternalReply::Result(RequestState::Completed)
+            );
+        }
+
+        async fn events(&self, after: u64) -> Vec<SessionEvent> {
+            let IpcResponse::SessionEvents(events) = self
+                .ipc
+                .request(IpcRequest::ReadSessionEvents { after })
+                .await
+                .unwrap()
+            else {
+                panic!("expected event stream page");
+            };
+            events
+        }
+
+        async fn close(self) {
+            self.server.cancellation_token().cancel();
+            timeout(Duration::from_secs(3), self.listener)
+                .await
+                .unwrap()
+                .unwrap()
+                .unwrap();
+        }
+    }
+
+    #[tokio::test]
+    async fn stale_daemon_nonce_is_rejected_before_external_routing() {
+        let f = Fixture::start(&AppConfig::default()).await;
+        let client = f.register().await;
+        let before = f.status().await;
+        let stale = uuid::Uuid::nil();
+        assert_ne!(stale, f.server.instance().nonce);
+        let begin = ExternalRequest::BeginTurn {
+            client,
+            request_id: RequestId(1),
+        };
+        assert!(
+            matches!(f.request(stale, begin.clone()).await, IpcResponse::Error { code, .. } if code == "protocol_mismatch")
+        );
+        assert_eq!(
+            f.get_result(client, 1).await,
+            RequestState::Refused(RefusalCode::ResultUnavailable)
+        );
+        assert_eq!(f.status().await, before);
+
+        let origin = f.begin(client).await;
+        let working = f.status().await;
+        assert!(working.supervision.as_ref().unwrap().external_working);
+        assert_eq!(working.grant_owner, None);
+        assert_eq!(
+            f.get_result(client, 1).await,
+            RequestState::Begun(origin.clone())
+        );
+        assert!(
+            matches!(f.request(stale, ExternalRequest::RetireClient { client }).await, IpcResponse::Error { code, .. } if code == "protocol_mismatch")
+        );
+        assert_eq!(
+            f.get_result(client, 1).await,
+            RequestState::Begun(origin.clone())
+        );
+        assert_eq!(f.status().await, working);
+        assert_eq!(f.io.captures.load(Ordering::Relaxed), 0);
+        assert_eq!(f.server.host().jpeg_encodes(), 0);
+        f.finish(client, origin.turn_id, 2).await;
+        f.close().await;
+    }
+
+    #[tokio::test]
+    async fn inactive_short_lived_companion_disappears_from_status() {
+        use deskdive::host::CompanionSignal;
+        let mut app = AppConfig::default();
+        app.companion.enabled = true;
+        let fixture = Fixture::start(&app).await;
+        let client = fixture.register().await;
+        let request = ExternalRequest::Companion {
+            client,
+            sequence: 1,
+            signal: CompanionSignal::RequestStatus,
+        };
+        assert!(matches!(
+            fixture.external(request.clone()).await,
+            ExternalReply::Status(_)
+        ));
+        assert!(
+            fixture
+                .status()
+                .await
+                .supervision
+                .unwrap()
+                .companion_connected
+        );
+        tokio::time::pause();
+        tokio::time::advance(Duration::from_secs(15 * 60 + 1)).await;
+        tokio::time::resume();
+        assert!(
+            !fixture
+                .status()
+                .await
+                .supervision
+                .unwrap()
+                .companion_connected
+        );
+        assert!(matches!(
+            fixture
+                .request(fixture.server.instance().nonce, request)
+                .await,
+            IpcResponse::Error { .. }
+        ));
+        fixture.close().await;
+    }
+
+    #[tokio::test]
+    async fn persistent_controller_loss_revokes_review_but_short_lived_ipc_keeps_it() {
+        let mut app = AppConfig::default();
+        app.control.execution_mode = ExecutionMode::StepConfirm;
+        for (persistent, explicit) in [(false, true), (true, true), (true, false)] {
+            let f = Fixture::start(&app).await;
+            let ordinary = f.register().await;
+            let (client, connection) = if persistent {
+                let endpoint =
+                    LocalListener::endpoint(f.ipc.endpoint(), ConnectionScope::Controller);
+                let (binding, stream) = timeout(Duration::from_secs(3), async {
+                    let mut stream = UnixStream::connect(&endpoint).await.unwrap();
+                    let len = stream.read_u32().await.unwrap() as usize;
+                    assert!((1..=deskdive::surface::frame::MAX_METADATA_BYTES).contains(&len));
+                    let mut bytes = vec![0; len];
+                    stream.read_exact(&mut bytes).await.unwrap();
+                    let binding: ConnectionBinding = rmp_serde::from_slice(&bytes).unwrap();
+                    (binding, stream)
+                })
+                .await
+                .unwrap();
+                assert_eq!(binding.scope, ConnectionScope::Controller);
+                assert_eq!(binding.session_id, f.status().await.session_id);
+                assert_ne!(binding.registration_id, ordinary);
+                (binding.registration_id, Some(stream))
+            } else {
+                (ordinary, None)
+            };
+
+            let turn = if explicit {
+                let origin = f.begin(client).await;
+                let working = f.status().await;
+                assert!(working.supervision.as_ref().unwrap().external_working);
+                assert_eq!(working.grant_owner, None);
+                assert_eq!(
+                    f.get_result(client, 1).await,
+                    RequestState::Begun(origin.clone())
+                );
+                origin.turn_id
+            } else {
+                0
+            };
+            let reply = f
+                .external(ExternalRequest::Observe {
+                    client,
+                    include_image: true,
+                    monitor_id: None,
+                    roi: None,
+                    max_size: None,
+                    since_observation_id: None,
+                })
+                .await;
+            let ExternalReply::Image {
+                viewport,
+                result: ObserveResult::Full(_),
+            } = reply
+            else {
+                panic!("expected synthetic image observation: {reply:?}");
+            };
+            let reply = f
+                .external(ExternalRequest::Act {
+                    client,
+                    request_id: RequestId(2),
+                    action: ActRequest {
+                        observation: viewport.source,
+                        coordinates: Default::default(),
+                        action: ExternalAction::Update(point_move()),
+                        options: Default::default(),
+                    },
+                })
+                .await;
+            let ExternalReply::Result(RequestState::Submitted(ref submitted)) = reply else {
+                panic!("expected pending review: {reply:?}");
+            };
+            let SubmissionOutcome::Reviewing(review_id) = submitted.outcome else {
+                panic!("expected pending review: {submitted:?}");
+            };
+            let reviewing = f.status().await;
+            assert_eq!(reviewing.state, SessionState::Reviewing);
+            assert_eq!(reviewing.review_id, Some(review_id.0));
+            assert_eq!(reviewing.grant_owner, Some(GrantOwner::Mcp));
+            assert_eq!(
+                f.get_result(client, 2).await,
+                RequestState::Submitted(submitted.clone())
+            );
+            assert!(f.io.applied.lock().unwrap().is_empty());
+
+            if persistent {
+                // Only the liveness connection is dropped here. All the ordinary
+                // request-response exchanges have already ended.
+                f.io.trace.lock().unwrap().clear();
+                drop(connection);
+                let paused = timeout(Duration::from_secs(3), async {
+                    loop {
+                        let state = f.status().await;
+                        if state.state == SessionState::Paused && state.grant_owner.is_none() {
+                            break state;
+                        }
+                        tokio::task::yield_now().await;
+                    }
+                })
+                .await
+                .unwrap();
+                assert_eq!(paused.pause_cause, Some(PauseCause::ExternalInput));
+                assert_ne!(paused.execution_epoch, reviewing.execution_epoch);
+                assert!(!paused.supervision.as_ref().unwrap().external_working);
+                assert!(paused.review_id.is_none());
+                assert_eq!(
+                    f.get_result(client, 2).await,
+                    RequestState::Refused(RefusalCode::ResultUnavailable)
+                );
+                assert!(f.io.applied.lock().unwrap().is_empty());
+                assert!(f.io.trace.lock().unwrap().contains(&"release"));
+                assert_eq!(
+                    f.ipc.request(IpcRequest::Resume).await.unwrap(),
+                    IpcResponse::Accepted
+                );
+                let next = f.begin(ordinary).await;
+                assert!(next.turn_id > turn);
+                f.finish(ordinary, next.turn_id, 2).await;
+            } else {
+                // The initiating request connection is gone. Only a local review
+                // decision can settle the pending action.
+                let mut outcomes = f.server.control().review_outcomes();
+                f.io.confirm(review_id.0);
+                let (id, result) = timeout(Duration::from_secs(3), outcomes.recv())
+                    .await
+                    .unwrap()
+                    .unwrap();
+                assert_eq!(id, review_id.0);
+                assert!(result.is_ok(), "{result:?}");
+                let settled = f.get_result(client, 2).await;
+                assert!(
+                    matches!(settled, RequestState::Submitted(ref reply) if matches!(reply.outcome, SubmissionOutcome::Applied { .. })),
+                    "{settled:?}"
+                );
+                assert_eq!(f.io.applied.lock().unwrap().len(), 1);
+                assert_eq!(f.status().await.grant_owner, None);
+                f.finish(client, turn, 3).await;
+                assert_eq!(
+                    f.external(ExternalRequest::RetireClient { client }).await,
+                    ExternalReply::Acknowledged
+                );
+                assert_eq!(
+                    f.get_result(client, 1).await,
+                    RequestState::Refused(RefusalCode::ResultUnavailable)
+                );
+            }
+            f.close().await;
+        }
+    }
+
+    #[tokio::test]
+    async fn read_session_events_is_opt_in_and_cursor_reads_are_passive() {
+        for enabled in [false, true] {
+            let mut app = AppConfig::default();
+            app.session_events.enabled = enabled;
+            let f = Fixture::start(&app).await;
+            let initial = f.status().await;
+            assert!(f.events(0).await.is_empty());
+            assert_eq!(
+                f.ipc.request(IpcRequest::Pause).await.unwrap(),
+                IpcResponse::Accepted
+            );
+            let paused = f.events(0).await;
+            assert_eq!(f.status().await.state, SessionState::Paused);
+            assert_eq!(
+                f.ipc.request(IpcRequest::Resume).await.unwrap(),
+                IpcResponse::Accepted
+            );
+            let before_read = f.status().await;
+            let all = f.events(0).await;
+            if enabled {
+                let pause_id = paused
+                    .iter()
+                    .find_map(|event| match event.fact {
+                        SessionFact::Intervention {
+                            kind: InterventionKind::Paused { pause_id, .. },
+                            ..
+                        } => Some(pause_id),
+                        _ => None,
+                    })
+                    .expect("pause event");
+                let cursor = paused.last().unwrap().stamp.sequence;
+                let resumed = f.events(cursor).await;
+                assert!(resumed.iter().any(|event| matches!(event.fact, SessionFact::SessionResumed { pause_id: id, resume_observation: None } if id == pause_id)));
+                assert_eq!(all, [paused, resumed].concat());
+                for (index, event) in all.iter().enumerate() {
+                    assert_eq!(event.stamp.schema, 1);
+                    assert_eq!(event.stamp.sequence, index as u64 + 1);
+                    assert_eq!(event.session_id, initial.session_id);
+                    assert_eq!(event.stamp.instance_id, all[0].stamp.instance_id);
+                }
+                assert!(
+                    f.events(all.last().unwrap().stamp.sequence)
+                        .await
+                        .is_empty()
+                );
+            } else {
+                assert!(paused.is_empty() && all.is_empty());
+            }
+            assert!(f.events(u64::MAX).await.is_empty());
+            assert_eq!(f.status().await, before_read);
+            assert_eq!(f.io.captures.load(Ordering::Relaxed), 0);
+            assert!(f.io.applied.lock().unwrap().is_empty());
+            f.close().await;
+        }
+    }
+
+    #[tokio::test]
+    async fn legacy_ipc_timeout_remains_fifteen_seconds_without_mutation_retry() {
+        use deskdive::daemon::ipc::{IPC_CLIENT_TIMEOUT, IpcWireRequest};
+        use std::io::ErrorKind;
+
+        assert_eq!(IPC_CLIENT_TIMEOUT, Duration::from_secs(15));
+        let dir = tempfile::tempdir_in("/tmp").unwrap();
+        let endpoint = dir.path().join("legacy.sock");
+        let listener = tokio::net::UnixListener::bind(&endpoint).unwrap();
+        let host = IpcHost::new(Arc::new(LocalIpcClient::new(endpoint)));
+        let call = tokio::spawn(async move { host.command(IpcRequest::Pause).await });
+        let (mut stream, _) = timeout(Duration::from_secs(2), listener.accept())
+            .await
+            .unwrap()
+            .unwrap();
+        let mut bytes = vec![0; stream.read_u32().await.unwrap() as usize];
+        stream.read_exact(&mut bytes).await.unwrap();
+        let wire: IpcWireRequest = rmp_serde::from_slice(&bytes).unwrap();
+        assert_eq!(wire.protocol_version, 2);
+        assert_eq!(wire.request, IpcRequest::Pause);
+
+        // Advance a stalled reply on the real local transport without waiting
+        // fifteen seconds of wall clock time.
+        tokio::time::pause();
+        let stalled_at = tokio::time::Instant::now();
+        tokio::time::advance(Duration::from_secs(14)).await;
+        tokio::task::yield_now().await;
+        assert!(!call.is_finished());
+        tokio::time::advance(Duration::from_secs(1)).await;
+        let result = call.await.unwrap();
+        assert!(stalled_at.elapsed() <= Duration::from_millis(15_050));
+        assert!(
+            matches!(result, Err(HostError::Unavailable(ref message)) if message.contains("timed out") && message.contains("Outcome unknown")),
+            "{result:?}"
+        );
+        tokio::time::resume();
+        let mut byte = [0];
+        match timeout(Duration::from_secs(1), stream.read(&mut byte))
+            .await
+            .unwrap()
+        {
+            Ok(0) => {}
+            Err(error) if error.kind() == ErrorKind::ConnectionReset => {}
+            result => panic!("expected closed request connection: {result:?}"),
+        }
+        assert!(
+            timeout(Duration::from_millis(50), listener.accept())
+                .await
+                .is_err()
+        );
+    }
+}
+
+#[tokio::test]
+async fn legacy_daemon_rejects_semantic_only_without_any_image_fallback() {
+    use deskdive::{
+        host::{ExternalRequest, IpcHost},
+        mcp::Dispatcher,
+    };
+    use serde_json::json;
+    use std::{io, sync::Mutex};
+
+    struct LegacyIpc {
+        requests: Mutex<Vec<IpcRequest>>,
+        status: DaemonStatus,
+        closes: bool,
+    }
+    impl DaemonIpc for LegacyIpc {
+        fn request(
+            &self,
+            request: IpcRequest,
+        ) -> futures::future::BoxFuture<'_, io::Result<IpcResponse>> {
+            self.requests.lock().unwrap().push(request.clone());
+            Box::pin(async move {
+                match request {
+                    IpcRequest::StatusCurrent => Ok(IpcResponse::Status(self.status.clone())),
+                    IpcRequest::External(ExternalIpcRequest {
+                        request: ExternalRequest::RegisterClient,
+                        ..
+                    }) => {
+                        if self.closes {
+                            Err(io::ErrorKind::UnexpectedEof.into())
+                        } else {
+                            Ok(IpcResponse::Error {
+                                code: "unknown_variant".into(),
+                                message: "unknown request".into(),
+                            })
+                        }
+                    }
+                    _ => panic!("unexpected request for semantic-only observation: {request:?}"),
+                }
+            })
+        }
+    }
+
+    let nonce = uuid::Uuid::new_v4();
+    for closes in [false, true] {
+        let ipc = Arc::new(LegacyIpc {
+            requests: Mutex::new(vec![]),
+            status: serde_json::from_value(json!({
+                "session":{"state":"ready","session_id":"legacy","generation_id":1,"next_seq":1,"scene_revision":0},
+                "instance":{"pid":1,"protocol_version":2,"nonce":nonce}
+            })).unwrap(),
+            closes,
+        });
+        let host = IpcHost::new(ipc.clone());
+        let dispatcher = Dispatcher::new(&host);
+        let response = dispatcher.dispatch(json!({
+            "jsonrpc":"2.0","id":1,"method":"tools/call",
+            "params":{"name":"desktop_observe","arguments":{"include_image":false,"max_size":[64,48]}}
+        })).await.unwrap();
+        assert_eq!(response["error"]["code"], -32602);
+        assert!(ipc.requests.lock().unwrap().is_empty());
+        for id in [2, 3] {
+            let response = dispatcher
+                .dispatch(json!({
+                    "jsonrpc":"2.0","id":id,"method":"tools/call",
+                    "params":{"name":"desktop_observe","arguments":{"include_image":false}}
+                }))
+                .await
+                .unwrap();
+            assert_eq!(response["error"]["code"], -32000);
+            assert!(
+                response["error"]["message"]
+                    .as_str()
+                    .unwrap()
+                    .contains("semantic_only")
+            );
+            assert!(response.get("result").is_none());
+        }
+        dispatcher.retire().await;
+        assert_eq!(
+            *ipc.requests.lock().unwrap(),
+            [
+                IpcRequest::StatusCurrent,
+                IpcRequest::External(ExternalIpcRequest {
+                    nonce,
+                    request: ExternalRequest::RegisterClient
+                }),
+            ]
+        );
     }
 }
 

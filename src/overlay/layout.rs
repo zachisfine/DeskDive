@@ -164,7 +164,11 @@ fn review_text(
     }
     let mut context = Vec::new();
     if let Some(app) = d.application.as_deref().map(line).filter(|s| !s.is_empty()) {
-        context.push(c.text(ReviewUnknownFocus).replace("{application}", &app));
+        if matches!(d.action, LaunchApp) {
+            context.push(app);
+        } else {
+            context.push(c.text(ReviewUnknownFocus).replace("{application}", &app));
+        }
     }
     if let Some(index) = d.display {
         context.push(
@@ -215,6 +219,7 @@ pub struct PillLayout {
     pub(super) host: Rect,
     pub(super) locale: Locale,
     pub(super) muted: bool,
+    pub(super) sharing: bool,
     pub(super) recording: Option<RecordingMark>,
     live_width: u32,
 }
@@ -365,6 +370,7 @@ impl PillLayout {
             permission: None,
             locale: options.locale,
             muted: false,
+            sharing: false,
             recording: None,
             live_width: 0,
         };
@@ -560,6 +566,15 @@ impl PillLayout {
         // Use a second baseline in the leading zone. Neither the desktop
         // bounds nor the local action targets depend on the elapsed digits.
         self.status.height = self.bounds.height.saturating_sub(px(16.));
+        // Keep the REC clock and the sharing badge on separate baselines,
+        // even at the narrowest dock. Neither changes the Stop edge.
+        if self.sharing && self.recording.is_some() {
+            let extra = px(18.).min(self.host.height.saturating_sub(self.bounds.height));
+            self.bounds.height += extra;
+            for button in self.stop.iter_mut().chain(&mut self.editor) {
+                button.y += (extra / 2) as i32;
+            }
+        }
         if *state == PillState::Editing
             && let Some(field) = &mut self.editor
         {

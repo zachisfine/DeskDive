@@ -51,3 +51,14 @@ impl Mode {
         Ok(())
     }
 }
+
+#[tokio::test]
+async fn replay_keeps_reasoning_but_only_the_live_frame() {
+    let body = crate::models::exchange::bounded::tests::two_frames("deepseek-chat", &[
+        json!({"choices":[{"finish_reason":"stop","delta":{"content":"ok","reasoning_content":"reason"}}]}),
+    ]).await;
+    let messages = &body["messages"];
+    assert_eq!(messages[0]["content"], "first");
+    assert_eq!(messages[1]["reasoning_content"], "reason");
+    assert_eq!(messages[2]["content"][1]["type"], "image_url");
+}

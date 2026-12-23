@@ -20,6 +20,7 @@ use tokio_tungstenite::{
     },
 };
 use url::Url;
+use zeroize::Zeroizing;
 
 use super::trace;
 use crate::config::PublicHttpHeaders;
@@ -60,9 +61,18 @@ where
     F: Future<Output = Result<(), ModelError>> + Send + 'static,
 {
     let (tx, rx) = mpsc::channel(8);
+    // Keep legacy unbound adapter streams compatible. Only Owner-bound
+    // exchanges need typed numeric rejection details for the terminal reply.
+    let bound = crate::models::exchange::ExchangeContext::current().is_some();
     let work = run(Events(tx.clone()));
     let driver = async move {
         if let Err(error) = work.await {
+            let error = match error {
+                ModelError::Http { message, .. } if !bound => ModelError::Transport(message),
+                ModelError::Rpc { message, .. } if !bound => ModelError::Protocol(message),
+                ModelError::Io { message, .. } if !bound => ModelError::Transport(message.into()),
+                other => other,
+            };
             let _ = tx.send(Err(error)).await;
         }
     }
@@ -89,13 +99,31 @@ where
 
 pub type Socket = WebSocketStream<MaybeTlsStream<TcpStream>>;
 
+fn transport_error(
+    message: &'static str,
+    mut error: &(dyn std::error::Error + 'static),
+) -> ModelError {
+    loop {
+        if let Some(os_error) = error
+            .downcast_ref::<io::Error>()
+            .and_then(io::Error::raw_os_error)
+        {
+            return ModelError::Io { os_error, message };
+        }
+        let Some(source) = error.source() else {
+            return ModelError::Transport(message.into());
+        };
+        error = source;
+    }
+}
+
 pub(in crate::models) async fn connect_tcp(url: &Url) -> Result<TcpStream, ModelError> {
     let (preferred, other) = resolve_tcp(url)
         .await
-        .map_err(|_| ModelError::Transport("DNS lookup failed for WebSocket endpoint".into()))?;
+        .map_err(|e| transport_error("DNS lookup failed for WebSocket endpoint", &e))?;
     connect_addresses(&preferred, &other)
         .await
-        .map_err(|_| ModelError::Transport("Cannot reach WebSocket endpoint".into()))
+        .map_err(|e| transport_error("Cannot reach WebSocket endpoint", &e))
 }
 
 async fn resolve_tcp(url: &Url) -> io::Result<(Vec<SocketAddr>, Vec<SocketAddr>)> {
@@ -187,11 +215,11 @@ impl Transport {
         let base = parse_endpoint(endpoint)?;
         let mut headers = HeaderMap::new();
         if let Some(key) = key {
-            let raw = if header == "authorization" {
+            let raw = Zeroizing::new(if header == "authorization" {
                 format!("Bearer {key}")
             } else {
                 key.to_owned()
-            };
+            });
             let mut value = HeaderValue::from_str(&raw)
                 .map_err(|_| ModelError::Config("Invalid API key format".into()))?;
             value.set_sensitive(true);
@@ -300,8 +328,16 @@ async fn ws_attempt(
         .await
         .map(|(ws, _)| ws)
         .map_err(|error| {
+            let status = match &error {
+                WsError::Http(response) => Some(response.status().as_u16()),
+                _ => None,
+            };
             let (message, retryable) = handshake_error(error);
-            (ModelError::Transport(message), retryable)
+            let error = match status {
+                Some(status) => ModelError::Http { status, message },
+                None => ModelError::Transport(message),
+            };
+            (error, retryable)
         })
 }
 
@@ -389,15 +425,24 @@ fn check_error(value: &Value, prefix: &str) -> Result<(), ModelError> {
     } else {
         return Ok(());
     };
-    Err(ModelError::Protocol(provider_message(prefix, error)))
+    let message = provider_message(prefix, error);
+    Err(
+        match error["code"].as_i64().and_then(|v| i32::try_from(v).ok()) {
+            Some(code) => ModelError::Rpc { code, message },
+            None => ModelError::Protocol(message),
+        },
+    )
 }
 
 async fn http_error(response: reqwest::Response) -> ModelError {
     let code = response.status().as_u16();
     let status = format!("HTTP {code}");
-    // The transcription streaming probe matches these exact strings to retry.
+    // The transcription streaming probe needs only the status to retry.
     if matches!(code, 400 | 422 | 501) && response.url().path().ends_with("/audio/transcriptions") {
-        return ModelError::Transport(status);
+        return ModelError::Http {
+            status: code,
+            message: status,
+        };
     }
     let mut body = Vec::new();
     let mut reader = response
@@ -410,9 +455,15 @@ async fn http_error(response: reqwest::Response) -> ModelError {
             serde_json::from_slice(&body)
         })
     {
-        return ModelError::Transport(provider_message(&status, &value["error"]));
+        return ModelError::Http {
+            status: code,
+            message: provider_message(&status, &value["error"]),
+        };
     }
-    ModelError::Transport(status)
+    ModelError::Http {
+        status: code,
+        message: status,
+    }
 }
 
 fn ws_error(_: WsError) -> ModelError {
@@ -449,7 +500,10 @@ pub(in crate::models) async fn receive_live(
             Some(status @ 100..=599) => format!("Provider rejected the request ({status})"),
             _ => "Provider rejected the request".to_owned(),
         };
-        return Err(ModelError::Protocol(message));
+        return Err(match code.and_then(|v| i32::try_from(v).ok()) {
+            Some(code) => ModelError::Rpc { code, message },
+            None => ModelError::Protocol(message),
+        });
     }
     Ok(value)
 }
@@ -562,7 +616,7 @@ impl Records {
             request_ms = started.elapsed().as_millis(),
             "HTTP request to headers"
         );
-        let response = response.map_err(|_| ModelError::Transport("HTTP request failed".into()))?;
+        let response = response.map_err(|e| transport_error("HTTP request failed", &e))?;
         trace::http_status(response.status().as_u16());
         if !response.status().is_success() {
             let limited = response.status() == reqwest::StatusCode::TOO_MANY_REQUESTS;
@@ -725,13 +779,19 @@ mod tests {
 
     #[test]
     fn debug_redacts_http_and_websocket_headers() {
-        for header in ["authorization", "x-goog-api-key", "x-api-key"] {
+        for (header, expected) in [
+            ("authorization", "Bearer not-a-real-credential"),
+            ("x-goog-api-key", "not-a-real-credential"),
+            ("x-api-key", "not-a-real-credential"),
+        ] {
             let client = Transport::new(
                 "https://example.test/private-route",
                 Some("not-a-real-credential"),
                 header,
             )
             .unwrap();
+            assert_eq!(client.headers[header], expected);
+            assert!(client.headers[header].is_sensitive());
             assert!(!format!("{client:?}").contains("not-a-real-credential"));
             assert!(!format!("{client:?}").contains("private-route"));
         }

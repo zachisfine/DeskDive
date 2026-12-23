@@ -261,6 +261,28 @@ fn editor_cannot_overwrite_an_external_edit() {
 
 #[cfg(unix)]
 #[test]
+fn memory_reuses_legacy_locks_but_rejects_symlinked_locks() {
+    use std::os::unix::fs::{PermissionsExt, symlink};
+
+    let root = tempfile::tempdir().unwrap();
+    let store = MemoryStore::new(root.path(), &Default::default()).unwrap();
+    let lock = store.path().with_extension("md.lock");
+    store.load().unwrap();
+    assert_eq!(lock.metadata().unwrap().permissions().mode() & 0o777, 0o600);
+    fs::set_permissions(&lock, fs::Permissions::from_mode(0o644)).unwrap();
+    let revision = store.load().unwrap().revision;
+    store.replace(revision, "original").unwrap();
+    fs::remove_file(&lock).unwrap();
+    symlink(store.path(), &lock).unwrap();
+    assert_eq!(
+        store.load().unwrap_err().kind(),
+        io::ErrorKind::PermissionDenied
+    );
+    assert_eq!(fs::read_to_string(store.path()).unwrap(), "original");
+}
+
+#[cfg(unix)]
+#[test]
 fn refuses_links_at_each_memory_boundary() {
     use std::os::unix::fs::symlink;
     let dir = tempfile::tempdir().unwrap();
@@ -343,6 +365,209 @@ fn cache_hints_are_opt_in_and_keep_provider_settings_separate() {
             CacheHint::GeminiPrefix,
         ]
     );
+}
+
+#[test]
+fn session_context_retains_pins_and_typed_outcomes_across_220_mixed_commits() {
+    use deskdive::{
+        context::{BudgetAction, SessionContext, TaskRecord},
+        control::{
+            DispatchDisposition, Effect, ExecutionEpoch, ExecutionMode, ProposalOrigin,
+            RefusalCode, StepRef, VerificationDisposition,
+        },
+        desktop::ObservationRef,
+        models::{
+            CapabilityRole,
+            brain::history::{AnchorKind, SessionMemory},
+        },
+    };
+    let mut context = SessionContext::default();
+    context
+        .pin(AnchorKind::Constraint, "keep the draft")
+        .unwrap();
+    context.set_objective(1, "first objective");
+    let step = StepRef {
+        origin: ProposalOrigin {
+            session_id: "continuity".into(),
+            epoch: ExecutionEpoch(2),
+            generation_id: 3,
+            turn_id: 1,
+        },
+        proposal_id: 4,
+        step_index: 0,
+    };
+    let observation = |id: u64| ObservationRef {
+        surface_id: 9,
+        observation_id: id.try_into().unwrap(),
+    };
+    let mut dispatch = TaskRecord::new(step.clone(), Effect::DesktopInput);
+    dispatch.dispatch = Some(DispatchDisposition::Partial);
+    dispatch.refusal = Some(RefusalCode::StaleTarget);
+    dispatch.evidence.dispatched_against = Some(observation(10));
+    context.record_task(dispatch);
+    let mut evictions = 0;
+    for id in 1..=220 {
+        if id == 110 {
+            context.set_objective(id, "second objective");
+            context.retire_objective(1);
+            let mut verification = TaskRecord::new(step.clone(), Effect::DesktopInput);
+            verification.verification = Some(VerificationDisposition::Contradicted);
+            verification.evidence.observed_after = Some(observation(11));
+            context.record_task(verification);
+        }
+        let event = format!("event-{id:03} {}", "界".repeat(48));
+        let (user, answer) = match id % 3 {
+            0 => (event.as_str(), ""),
+            1 => (event.as_str(), "completed"),
+            _ => ("", event.as_str()),
+        };
+        let action = context.commit_turn(id, user, answer);
+        assert!(!action.requires_socket_rotation());
+        evictions += u64::from(action == BudgetAction::LocalEviction);
+        assert!(context.conversation.summary().chars().count() <= SessionMemory::MAX_CHARS);
+        assert!(
+            context
+                .conversation
+                .summary()
+                .contains(&format!("event-{id:03}"))
+        );
+    }
+    assert!(evictions > 0);
+    assert_eq!(context.local_evictions, evictions);
+    assert_eq!(context.objective.as_ref().unwrap().turn_id, 110);
+    assert_eq!(context.tasks.len(), 1);
+    let task = &context.tasks[0];
+    assert_eq!(task.step, step);
+    assert_eq!(task.dispatch, Some(DispatchDisposition::Partial));
+    assert_eq!(
+        task.verification,
+        Some(VerificationDisposition::Contradicted)
+    );
+    assert_eq!(task.evidence.dispatched_against, Some(observation(10)));
+    assert_eq!(task.evidence.observed_after, Some(observation(11)));
+    assert_eq!(task.refusal, Some(RefusalCode::StaleTarget));
+
+    let brain = context.handover(CapabilityRole::Brain, ExecutionMode::Standard);
+    assert_eq!(brain.live.objective.as_deref(), Some("second objective"));
+    assert_eq!(
+        brain.live.pins.entries(),
+        &[(AnchorKind::Constraint, "keep the draft".into())]
+    );
+    assert!(brain.snapshot.anchors.entries().is_empty());
+    assert!(!brain.snapshot.summary.contains("event-001"));
+    assert!(brain.snapshot.summary.contains("event-220"));
+    assert_eq!(brain.live.tasks[0].dispatch, task.dispatch);
+    assert_eq!(brain.live.tasks[0].verification, task.verification);
+    let decider = context.handover(CapabilityRole::Decide, ExecutionMode::Standard);
+    assert_eq!(
+        decider.snapshot.summary,
+        context.decider_projection().join("\n")
+    );
+    assert!(context.decider_projection().len() <= SessionMemory::FOLD_EVENTS);
+    for role in [
+        CapabilityRole::Speech,
+        CapabilityRole::Motor,
+        CapabilityRole::Verify,
+    ] {
+        let handover = context.handover(role, ExecutionMode::Standard);
+        assert!(handover.snapshot.reference_prefix().is_empty());
+        assert!(handover.live.tasks.is_empty() && handover.live.objective.is_none());
+    }
+}
+
+#[test]
+fn prompt_epoch_prefix_and_committed_provider_items_are_byte_stable_until_rebuild() {
+    use deskdive::{
+        context::SessionContext, control::ExecutionMode, models::brain::history::AnchorKind,
+    };
+    let mut context = SessionContext::default();
+    context.commit_turn(1, "seed", "ready");
+    let mut projection = context
+        .http_projection(ExecutionMode::Standard, 512, 4096)
+        .unwrap();
+    let epoch = projection.prompt_epoch();
+    let prefix = projection.snapshot().reference_prefix().into_bytes();
+    let mut expected = Vec::new();
+    for id in 2..=12 {
+        context.set_objective(id, format!("objective {id}"));
+        context
+            .pin(AnchorKind::Fact, "temporary reference")
+            .unwrap();
+        context.commit_turn(id, &format!("turn-{id} {}", "界".repeat(300)), "done");
+        let item = format!(r#"["call-b-{id}","call-a-{id}","result-b-{id}","result-a-{id}"]"#)
+            .into_bytes();
+        projection.prepare(&context, ExecutionMode::Standard);
+        assert_eq!(projection.committed(), expected.as_slice());
+        projection.append_turn(&context, item.clone());
+        expected.push(item);
+        context.clear_pin(0).unwrap();
+        context.retire_objective(id);
+        assert_eq!(projection.prompt_epoch(), epoch);
+        assert_eq!(projection.snapshot().reference_prefix().as_bytes(), prefix);
+        assert_eq!(projection.committed(), expected.as_slice());
+    }
+    assert!(context.local_evictions > 0);
+    context.commit_turn(13, "high-water turn", "ready");
+    projection.append_turn(&context, vec![b'x'; 4096]);
+    assert_eq!(projection.prompt_epoch().0, epoch.0 + 1);
+    assert!(projection.committed().is_empty());
+    assert!(projection.snapshot().summary.contains("high-water turn"));
+    assert!(projection.snapshot().summary.len() <= 512);
+    assert_ne!(projection.snapshot().reference_prefix().as_bytes(), prefix);
+}
+
+#[test]
+fn memory_reload_and_both_non_reset_flush_forms_keep_late_commits_once() {
+    use deskdive::{
+        config::{MemoryRevision, MemorySnapshot},
+        context::{BudgetAction, SessionContext},
+        control::ExecutionMode,
+        models::{CapabilityRole, brain::history::AnchorKind},
+    };
+    for replacement in [
+        "",
+        "user: earlier — assistant: ready",
+        "user: earlier — assistant: ready\nuser: committed text — assistant: late answer",
+    ] {
+        let mut context = SessionContext::default();
+        context.pin(AnchorKind::Constraint, "keep pinned").unwrap();
+        context.commit_turn(1, "earlier", "ready");
+        context
+            .reload_memory(Some(MemorySnapshot {
+                profile: Default::default(),
+                revision: MemoryRevision(1),
+                text: "old reference".into(),
+            }))
+            .unwrap();
+        context.set_objective(2, "committed text");
+        context.begin_flush();
+        context
+            .reload_memory(Some(MemorySnapshot {
+                profile: Default::default(),
+                revision: MemoryRevision(2),
+                text: "new reference".into(),
+            }))
+            .unwrap();
+        context.commit_turn(2, "committed text", "late answer");
+        assert_eq!(
+            context.commit_turn(2, "duplicate microphone transcript", ""),
+            BudgetAction::Keep
+        );
+        context.begin_flush();
+        context.finish_flush(replacement);
+        context.finish_flush(replacement);
+        let next = context.handover(CapabilityRole::Brain, ExecutionMode::Standard);
+        assert_eq!(
+            next.snapshot.summary,
+            "user: earlier — assistant: ready\nuser: committed text — assistant: late answer"
+        );
+        assert_eq!(next.snapshot.memory.unwrap().text, "new reference");
+        assert_eq!(
+            next.live.pins.entries(),
+            &[(AnchorKind::Constraint, "keep pinned".into())]
+        );
+        assert_eq!(next.live.objective.as_deref(), Some("committed text"));
+    }
 }
 
 #[tokio::test]
@@ -432,6 +657,15 @@ async fn still_receipts_are_metadata_only_and_never_fold_into_memory_or_replay()
         assert_eq!(fs::read_dir(&dir).unwrap().count(), files);
         assert!(recorder.status().is_active());
     }
+    #[cfg(unix)]
+    for file in fs::read_dir(&dir).unwrap() {
+        use std::os::unix::fs::MetadataExt;
+        let file = file.unwrap();
+        assert_eq!(file.path().extension().unwrap(), "png");
+        let meta = file.metadata().unwrap();
+        assert_eq!(meta.mode() & 0o777, 0o600);
+        assert_eq!(meta.nlink(), 1);
+    }
     let movie = recorder.stop().await.unwrap();
     assert!(movie.has_audio);
     assert!(std::path::Path::new(&movie.last_file.unwrap()).starts_with(&movies));
@@ -448,7 +682,7 @@ async fn still_receipts_are_metadata_only_and_never_fold_into_memory_or_replay()
         .await
         .unwrap()
         .unwrap();
-    let [initial, saved, refused, _, next, folded] = requests.as_slice() else {
+    let [initial, saved, refused, next_prompt, next, folded] = requests.as_slice() else {
         panic!("expected three prompts and three receipts");
     };
     assert!(initial.body.to_string().contains("local reference"));
@@ -469,13 +703,31 @@ async fn still_receipts_are_metadata_only_and_never_fold_into_memory_or_replay()
             json!({"status":"still_exported","observation_id":4}),
         ),
     ] {
-        let last = reply.body["messages"].as_array().unwrap().last().unwrap();
+        // Live Owner context is appended after the provider-ordered items.
+        let last = reply.body["messages"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .rev()
+            .find(|message| message["role"] == "tool")
+            .unwrap();
         assert_eq!(last["tool_call_id"], id);
         assert_eq!(
             serde_json::from_str::<Value>(last["content"].as_str().unwrap()).unwrap(),
             payload
         );
         assert!(!reply.body.to_string().contains("data:image"));
+    }
+    let messages = saved.body["messages"].as_array().unwrap();
+    let end = messages
+        .iter()
+        .position(|item| item["tool_call_id"] == "first")
+        .unwrap()
+        + 1;
+    let committed = serde_json::to_vec(&messages[..end]).unwrap();
+    for request in [refused, next_prompt, next] {
+        let items = request.body["messages"].as_array().unwrap();
+        assert_eq!(serde_json::to_vec(&items[..end]).unwrap(), committed);
     }
     let prefix = folded.body["messages"][0]["content"].as_str().unwrap();
     assert_eq!(

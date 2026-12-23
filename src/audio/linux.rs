@@ -90,6 +90,11 @@ impl Drop for LinuxAudio {
 }
 
 impl AudioBackend for LinuxAudio {
+    fn playback_precision(&self) -> PlaybackPrecision {
+        // aplay exposes pipe writes and process lifetime, but no keyed cursor.
+        PlaybackPrecision::Unknown
+    }
+
     fn capture_16k(&self) -> BoxStream<'static, Result<Pcm, AudioError>> {
         let (tx, rx) = mpsc::channel(QUEUE_DEPTH);
         let program = self.arecord.clone();
@@ -380,6 +385,7 @@ mod tests {
         let tap = AudioTap::new();
         let frames = tap.subscribe(4);
         let mut audio = LinuxAudio::with_tap(Some(tap));
+        assert_eq!(audio.playback_precision(), PlaybackPrecision::Unknown);
         audio.arecord = program(
             "record",
             r"head -c 640 /dev/zero; printf '\064\022\000\200'",
@@ -399,6 +405,8 @@ mod tests {
 
         audio.play_24k(vec![123; 480]).await.unwrap();
         audio.play_24k(vec![-234; 480]).await.unwrap();
+        assert_eq!(audio.playback_precision(), PlaybackPrecision::Unknown);
+        assert!(audio.playback_position().is_none());
         timeout(Duration::from_secs(2), async {
             while audio.is_playing() {
                 tokio::time::sleep(Duration::from_millis(5)).await;

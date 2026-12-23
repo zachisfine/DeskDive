@@ -1,20 +1,20 @@
 //! OpenAI Realtime and the event vocabulary shared with compatible WS peers.
 use base64::{Engine, engine::general_purpose::STANDARD};
-use futures::future::BoxFuture;
 use serde_json::{Value, json};
 use url::Url;
 
 use crate::{
     config::EpochSnapshot,
     models::{
-        ModelError, Pcm, ProfileConfig,
+        ContinuationTrigger, ImagePrerequisite, InteractiveCapabilities, ModelError,
+        NegotiatedSession, Pcm, ProfileConfig, UsageScope,
         brain::{
             MotorMode, media,
             transport::{self, Socket, Transport, invalid_response, receive_live, send},
         },
         exchange::interactive::{
             AudioPolicy, Completion, Event, Frames, InteractiveWire, Live, Outbound, ToolCall,
-            instruction_parts,
+            instruction_parts, negotiate,
         },
     },
 };
@@ -51,23 +51,52 @@ pub(in crate::models) fn route(profile: &ProfileConfig) -> Result<Url, ModelErro
 /// Neither user input nor tools can run before the session update is acknowledged.
 pub(in crate::models) async fn update_session(
     socket: &mut Socket,
-    session: Value,
+    mut session: Value,
 ) -> Result<Value, ModelError> {
-    if receive_live(socket).await?.ok_or_else(invalid_response)?["type"] != "session.created" {
+    let mut created = receive_live(socket).await?.ok_or_else(invalid_response)?;
+    if created["type"] != "session.created" {
         return Err(ModelError::Protocol("Expected session.created".into()));
+    }
+    let initial = &mut created["session"];
+    if initial["capabilities"]["tools"] == false || initial["tools"] == false {
+        session.as_object_mut().unwrap().remove("tools");
     }
     send(socket, json!({"type":"session.update","session":session})).await?;
     let mut ack = receive_live(socket).await?.ok_or_else(invalid_response)?;
     if ack["type"] != "session.updated" {
         return Err(ModelError::Protocol("Expected session.updated".into()));
     }
-    Ok(ack["session"].take())
+    let mut updated = ack["session"].take();
+    if !updated.is_object() || updated.get("capabilities").is_some_and(|v| !v.is_object()) {
+        return Err(invalid_response());
+    }
+    if let Some(declarations) = initial["capabilities"].as_object() {
+        for (name, value) in declarations {
+            if updated["capabilities"][name].is_null() {
+                updated["capabilities"][name] = value.clone();
+            }
+        }
+    }
+    if updated["id"].is_null() && initial["id"].is_string() {
+        updated["id"] = initial["id"].take();
+    }
+    if initial["tools"] == false || initial["capabilities"]["tools"] == false {
+        updated["tools"] = json!(false);
+    }
+    Ok(updated)
 }
 
 pub(in crate::models) async fn configure(
     socket: &mut Socket,
-    mut session: Value,
+    session: Value,
 ) -> Result<(), ModelError> {
+    setup_session(socket, session).await.map(|_| ())
+}
+
+async fn setup_session(
+    socket: &mut Socket,
+    mut session: Value,
+) -> Result<NegotiatedSession, ModelError> {
     let format = json!({"type":"audio/pcm","rate":24000});
     session["type"] = json!("realtime");
     session["output_modalities"] = json!(["audio"]);
@@ -77,6 +106,7 @@ pub(in crate::models) async fn configure(
         }},
         "output":{"format":format}
     });
+    let tools = session.get("tools").is_some();
     let ack = update_session(socket, session).await?;
     let detection = &ack["audio"]["input"]["turn_detection"];
     if detection["create_response"] == true || detection["interrupt_response"] == true {
@@ -84,7 +114,21 @@ pub(in crate::models) async fn configure(
             "Expected manual realtime response control".into(),
         ));
     }
-    Ok(())
+    negotiate(
+        &ack,
+        InteractiveCapabilities {
+            audio_input: true,
+            audio_output: true,
+            vision: true,
+            tools,
+            image_prerequisite: Some(ImagePrerequisite::None),
+            continuation: Some(ContinuationTrigger::ResponseCreate),
+            cancellation: true,
+            truncate: true,
+            usage: UsageScope::PerRequest,
+            ..Default::default()
+        },
+    )
 }
 
 #[derive(Clone, Default)]
@@ -117,7 +161,7 @@ impl OpenAiRealtime {
             wire,
             motor,
             true,
-            profile.vision_max_edge,
+            profile,
         ))
     }
 
@@ -144,7 +188,7 @@ impl InteractiveWire for OpenAiRealtime {
         prefix: &'a EpochSnapshot,
         tools: Option<Vec<Value>>,
         base: Option<&'a str>,
-    ) -> BoxFuture<'a, Result<(), ModelError>> {
+    ) -> crate::models::wire::Setup<'a> {
         Box::pin(async move {
             if let Some(model) = &self.transcription {
                 let ack = update_session(
@@ -161,10 +205,17 @@ impl InteractiveWire for OpenAiRealtime {
                         "Expected a transcription session".into(),
                     ));
                 }
-                return Ok(());
+                return negotiate(
+                    &ack,
+                    InteractiveCapabilities {
+                        audio_input: true,
+                        usage: UsageScope::PerRequest,
+                        ..Default::default()
+                    },
+                );
             }
             let session = instructions(tools.unwrap_or_default(), prefix, false, base);
-            configure(socket, session).await
+            setup_session(socket, session).await
         })
     }
 
@@ -191,9 +242,9 @@ impl InteractiveWire for OpenAiRealtime {
         mut value: Value,
         stale: &dyn Fn(Option<&str>) -> bool,
     ) -> Result<Vec<Event>, ModelError> {
-        let id = value["response_id"]
+        let id = value["response"]["id"]
             .as_str()
-            .or_else(|| value["response"]["id"].as_str());
+            .or_else(|| value["response_id"].as_str());
         match value["type"].as_str() {
             Some("conversation.item.input_audio_transcription.delta")
                 if self.transcription.is_some() =>
@@ -202,9 +253,8 @@ impl InteractiveWire for OpenAiRealtime {
                     value["delta"].as_str().ok_or_else(invalid_response)?.into(),
                 )]);
             }
-            Some("response.created" | "input_audio_buffer.speech_started") => {
-                self.pending_calls.clear()
-            }
+            Some("response.created") if !stale(id) => self.pending_calls.clear(),
+            Some("input_audio_buffer.speech_started") => self.pending_calls.clear(),
             // An argument event may also accompany a cancelled or incomplete
             // response. Only its successful terminal packet authorizes a batch.
             Some("response.function_call_arguments.done") if !stale(id) => {
@@ -212,7 +262,14 @@ impl InteractiveWire for OpenAiRealtime {
                 return Ok(Vec::new());
             }
             Some("response.done") if !stale(id) => {
-                let pending = std::mem::take(&mut self.pending_calls);
+                let mut pending = std::mem::take(&mut self.pending_calls);
+                // Peers can omit response.created. A successful completion
+                // still cannot adopt arguments tagged for another response.
+                pending.retain(|call| {
+                    call["response_id"]
+                        .as_str()
+                        .is_none_or(|tag| Some(tag) == id)
+                });
                 let response = &mut value["response"];
                 if response["status"] == "completed" {
                     if let Some(output) = response["output"]
@@ -253,7 +310,11 @@ pub(in crate::models) fn instructions(
     for tool in &mut tools {
         tool["type"] = json!("function");
     }
-    json!({"tools":tools, "instructions":instruction_parts(prefix,stable,base).join("\n")})
+    let mut session = json!({"instructions":instruction_parts(prefix,stable,base).join("\n")});
+    if !tools.is_empty() {
+        session["tools"] = Value::Array(tools);
+    }
+    session
 }
 
 fn item(data: Value) -> Value {
@@ -287,6 +348,19 @@ pub(in crate::models) fn encode(message: Outbound<'_>, wait_for_screen: bool) ->
         }
         Outbound::Commit => frames.now.push(json!({"type":"input_audio_buffer.commit"})),
         Outbound::Respond => {}
+        Outbound::Truncate {
+            item_id,
+            content_index,
+            audio_end_ms,
+        } => {
+            return json!({"type":"conversation.item.truncate","item_id":item_id,
+                "content_index":content_index,"audio_end_ms":audio_end_ms})
+            .into();
+        }
+        Outbound::Playback { turn_id, samples } => {
+            return json!({"type":"playback.ack","turn_id":turn_id,"played_samples":samples})
+                .into();
+        }
     }
     let trigger = json!({"type":"response.create"});
     if wait_for_screen {
@@ -375,9 +449,25 @@ pub(in crate::models) fn decode(
             call.args = Ok(call.args?);
             Event::Calls(vec![call])
         }
-        "response.output_audio.delta" | "response.audio.delta" => {
-            Event::Audio(media::pcm(delta()?)?)
-        }
+        "engine.turn" => Event::EngineTurn(
+            value["turn_id"]
+                .as_str()
+                .ok_or_else(invalid_response)?
+                .into(),
+        ),
+        "playback.accepted" => Event::PlaybackAccepted(
+            value["turn_id"]
+                .as_str()
+                .ok_or_else(invalid_response)?
+                .into(),
+        ),
+        "response.output_audio.delta" | "response.audio.delta" => Event::Audio {
+            pcm: media::pcm(delta()?)?,
+            item: value["item_id"]
+                .as_str()
+                .zip(value["content_index"].as_u64())
+                .map(|(id, index)| (id.to_owned(), index)),
+        },
         "response.output_text.delta"
         | "response.output_audio_transcript.delta"
         | "response.text.delta"
@@ -429,7 +519,91 @@ mod tests {
                 .unwrap()
                 .starts_with(&conversation)
         );
+        assert!(session.get("tools").is_none());
         let speech = instructions(Vec::new(), &prefix, false, None);
         assert_eq!(speech["instructions"], "");
+        assert!(speech.get("tools").is_none());
+    }
+
+    #[test]
+    fn playback_reports_have_only_dialect_fields_and_no_response_trigger() {
+        for (report, expected) in [
+            (
+                Outbound::Truncate {
+                    item_id: "a",
+                    content_index: 1,
+                    audio_end_ms: 22,
+                },
+                json!({"type":"conversation.item.truncate","item_id":"a","content_index":1,"audio_end_ms":22}),
+            ),
+            (
+                Outbound::Playback {
+                    turn_id: "t",
+                    samples: 528,
+                },
+                json!({"type":"playback.ack","turn_id":"t","played_samples":528}),
+            ),
+        ] {
+            let frames = encode(report, true);
+            assert_eq!(frames.now, [expected]);
+            assert_eq!(frames.after_screen, None);
+        }
+        let audio = decode(
+            json!({"type":"response.output_audio.delta","item_id":"a",
+            "content_index":1,"delta":"AQD//w=="}),
+            &|_| false,
+        )
+        .unwrap();
+        assert!(matches!(&audio[0], Event::Audio{item: Some((id,1)), ..} if id == "a"));
+    }
+
+    #[test]
+    fn terminal_without_a_start_cannot_adopt_another_responses_calls() {
+        let mut wire = OpenAiRealtime::default();
+        wire.decode(
+            json!({"type":"response.function_call_arguments.done","response_id":"old",
+            "call_id":"c","name":"inspect","arguments":"{}"}),
+            &|_| false,
+        )
+        .unwrap();
+        let events = wire
+            .decode(
+                json!({"type":"response.done","response":{"id":"new","status":"completed"}}),
+                &|_| false,
+            )
+            .unwrap();
+        assert!(matches!(
+            events[0],
+            Event::Done {
+                status: Completion::Completed,
+                ..
+            }
+        ));
+    }
+
+    #[test]
+    fn retired_start_does_not_erase_current_arguments() {
+        let mut wire = OpenAiRealtime::default();
+        let stale = |id: Option<&str>| id == Some("old");
+        wire.decode(
+            json!({"type":"response.function_call_arguments.done","response_id":"new",
+            "call_id":"c","name":"inspect","arguments":"{}"}),
+            &stale,
+        )
+        .unwrap();
+        wire.decode(
+            json!({"type":"response.created","response":{"id":"old"}}),
+            &stale,
+        )
+        .unwrap();
+        let result = wire
+            .decode(
+                json!({"type":"response.done","response":{"id":"new","status":"completed"}}),
+                &stale,
+            )
+            .unwrap();
+        assert!(
+            matches!(&result[0], Event::Done{status:Completion::Tools(calls), ..} if calls.len()==1)
+        );
     }
 }

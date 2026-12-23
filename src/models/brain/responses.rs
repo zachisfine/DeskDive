@@ -14,27 +14,21 @@ pub(in crate::models) type Responses = Client<ResponsesCodec>;
 #[derive(Clone)]
 pub(in crate::models) struct ResponsesCodec {
     reasoning_effort: Option<String>,
+    supports_store_false: bool,
 }
 
 struct PendingCall {
     call: Call,
     item_id: Option<String>,
     finalized: bool,
-}
-
-enum CompletedItem {
-    Reasoning(Value),
-    Message(Value),
-    Call(u64),
+    completed: Option<Value>,
 }
 
 #[derive(Default)]
 pub(in crate::models) struct Reply {
     text: String,
     text_index: Option<u64>,
-    items: BTreeMap<(u64, usize), CompletedItem>,
-    next_seq: usize,
-    has_message: bool,
+    items: Vec<(u64, Value)>,
     saw_refusal_delta: bool,
     calls: BTreeMap<u64, PendingCall>,
     indices: HashMap<String, u64>,
@@ -48,72 +42,46 @@ fn check_id(field: Option<&Value>) -> Result<Option<&str>, ModelError> {
     }
 }
 
-fn record_item_id(record: &Value) -> Result<Option<&str>, ModelError> {
-    let top = check_id(record.get("item_id"))?;
-    let nested = check_id(record.get("item").and_then(|item| item.get("id")))?;
-    if let (Some(a), Some(b)) = (top, nested)
-        && a != b
-    {
-        return Err(invalid_response());
-    }
-    Ok(top.or(nested))
+fn output_index(record: &Value) -> Result<Option<u64>, ModelError> {
+    record
+        .get("output_index")
+        .map(|v| v.as_u64().ok_or_else(invalid_response))
+        .transpose()
 }
 
 impl Reply {
-    fn stage(self) -> Assistant {
-        let mut turn = Vec::new();
-        let mut serialized_calls = HashMap::new();
-        for (&index, pending) in &self.calls {
-            let call = &pending.call;
-            serialized_calls.insert(
-                index,
+    fn stage(mut self) -> Assistant {
+        if !self.text.is_empty()
+            && !self
+                .items
+                .iter()
+                .any(|(_, item)| item["type"] == "message" && item["role"] == "assistant")
+        {
+            let index = self
+                .text_index
+                .or_else(|| self.calls.keys().next().copied());
+            self.items.push((
+                index.unwrap_or(u64::MAX),
+                json!({"type":"message","role":"assistant","content":self.text}),
+            ));
+        }
+        let mut calls = Vec::with_capacity(self.calls.len());
+        for (index, pending) in self.calls {
+            let call = pending.call;
+            // Some streams end after arguments.done, without a completed item.
+            let item = pending.completed.unwrap_or_else(|| {
                 json!({"type":"function_call","call_id":call.id,
-                    "name":call.name,"arguments":call.arguments}),
-            );
+                    "name":call.name,"arguments":call.arguments})
+            });
+            self.items.push((index, item));
+            calls.push(call);
         }
-        let has_calls = !serialized_calls.is_empty();
-        let mut fallback = (!self.has_message && !self.text.is_empty())
-            .then(|| json!({"type":"message","role":"assistant","content":self.text}));
-        for ((index, _), item) in self.items {
-            if let Some(text_idx) = self.text_index
-                && index >= text_idx
-                && let Some(msg) = fallback.take()
-            {
-                turn.push(msg);
-            }
-            match item {
-                CompletedItem::Reasoning(value) => {
-                    if has_calls {
-                        turn.push(value);
-                    }
-                }
-                CompletedItem::Message(value) => turn.push(value),
-                CompletedItem::Call(call_idx) => {
-                    if self.text_index.is_none()
-                        && let Some(msg) = fallback.take()
-                    {
-                        turn.push(msg);
-                    }
-                    if let Some(value) = serialized_calls.remove(&call_idx) {
-                        turn.push(value);
-                    }
-                }
-            }
-        }
-        if let Some(msg) = fallback.take() {
-            turn.push(msg);
-        }
+        self.items.sort_by_key(|(index, _)| *index);
         Assistant {
             text: self.text,
-            items: turn,
-            calls: self.calls.into_values().map(|item| item.call).collect(),
+            items: self.items.into_iter().map(|(_, item)| item).collect(),
+            calls,
         }
-    }
-
-    fn record_seq(&mut self) -> usize {
-        let seq = self.next_seq;
-        self.next_seq += 1;
-        seq
     }
 
     fn emit_text(&mut self, output_index: Option<&Value>, value: &Value) -> Result<(), ModelError> {
@@ -125,13 +93,24 @@ impl Reply {
         Ok(())
     }
 
-    fn resolve_call(&self, record: &Value) -> Result<(u64, Option<String>), ModelError> {
-        let item_id = record_item_id(record)?;
+    fn resolve_call(
+        &self,
+        index: Option<u64>,
+        top_id: Option<&Value>,
+        item: &Value,
+    ) -> Result<(u64, Option<String>), ModelError> {
+        let top = check_id(top_id)?;
+        let nested = check_id(item.get("id"))?;
+        if let (Some(a), Some(b)) = (top, nested)
+            && a != b
+        {
+            return Err(invalid_response());
+        }
+        let item_id = top.or(nested);
         let known = item_id.and_then(|id| self.indices.get(id).copied());
-        let index = match record.get("output_index") {
+        let index = match index {
             None => known.ok_or_else(invalid_response)?,
-            Some(value) => {
-                let index = value.as_u64().ok_or_else(invalid_response)?;
+            Some(index) => {
                 if known.is_some_and(|i| i != index) {
                     return Err(invalid_response());
                 }
@@ -146,10 +125,20 @@ impl Reply {
         Ok((index, item_id.map(str::to_owned)))
     }
 
-    fn function(&mut self, record: &Value) -> Result<(), ModelError> {
-        let (index, item_id) = self.resolve_call(record)?;
-        let item = &record["item"];
-        let is_done = record["type"] == "response.output_item.done";
+    fn item(
+        &mut self,
+        index: Option<u64>,
+        top_id: Option<&Value>,
+        mut item: Value,
+        is_done: bool,
+    ) -> Result<(), ModelError> {
+        if item["type"].as_str().ok_or_else(invalid_response)? != "function_call" {
+            if is_done {
+                self.items.push((index.unwrap_or(u64::MAX), item));
+            }
+            return Ok(());
+        }
+        let (index, item_id) = self.resolve_call(index, top_id, &item)?;
         if let Some(pending) = self.calls.get_mut(&index) {
             if !is_done
                 || item["call_id"]
@@ -162,6 +151,9 @@ impl Reply {
                 return Err(invalid_response());
             }
             finalize_arguments(pending, &item["arguments"])?;
+            item["call_id"] = json!(pending.call.id);
+            item["name"] = json!(pending.call.name);
+            pending.completed = Some(item);
             if pending.item_id.is_none()
                 && let Some(id) = item_id
             {
@@ -192,19 +184,23 @@ impl Reply {
                 },
                 item_id,
                 finalized: false,
+                completed: None,
             };
             if is_done {
                 finalize_arguments(&mut pending, &item["arguments"])?;
+                pending.completed = Some(item);
             }
-            let seq = self.record_seq();
             self.calls.insert(index, pending);
-            self.items.insert((index, seq), CompletedItem::Call(index));
         }
         Ok(())
     }
 
     fn arguments(&mut self, record: &Value) -> Result<(), ModelError> {
-        let (index, item_id) = self.resolve_call(record)?;
+        let (index, item_id) = self.resolve_call(
+            output_index(record)?,
+            record.get("item_id"),
+            &record["item"],
+        )?;
         let pending = self.calls.get_mut(&index).ok_or_else(invalid_response)?;
         if pending.item_id.is_none()
             && let Some(id) = item_id
@@ -266,12 +262,23 @@ impl Responses {
                 profile.adapter
             )));
         }
-        let transport = Transport::new(profile.endpoint_url()?, key, "authorization")?;
+        let endpoint = super::transport::parse_endpoint(profile.endpoint_url()?)?;
+        let transport = Transport::new(endpoint.as_str(), key, "authorization")?;
         let codec = ResponsesCodec {
             reasoning_effort: profile.reasoning_effort.clone(),
+            supports_store_false: profile
+                .supports_store_false
+                .unwrap_or_else(|| official_openai_responses(&endpoint)),
         };
         Ok((codec, transport))
     }
+}
+
+fn official_openai_responses(endpoint: &url::Url) -> bool {
+    matches!(
+        endpoint.as_str().trim_end_matches('/'),
+        "https://api.openai.com/v1" | "https://api.openai.com/v1/responses"
+    )
 }
 
 impl Codec for ResponsesCodec {
@@ -283,7 +290,7 @@ impl Codec for ResponsesCodec {
     fn attach_image(
         &self,
         turn: &mut Vec<Value>,
-        data: String,
+        data: &str,
         detail: &str,
     ) -> Result<(), ModelError> {
         let image = json!({"type":"input_image","detail":detail,"image_url":format!("data:image/jpeg;base64,{data}")});
@@ -295,19 +302,6 @@ impl Codec for ResponsesCodec {
         }
         Ok(())
     }
-    fn prune_images(&self, turn: &mut [Value]) {
-        for item in turn {
-            if item["role"] == "user"
-                && let Some(parts) = item["content"].as_array_mut()
-            {
-                parts.retain(|part| part["type"] != "input_image");
-                if parts.is_empty() {
-                    parts.push(json!({"type":"input_text","text":"[prior screenshot omitted]"}));
-                }
-            }
-        }
-    }
-
     fn answer(&self, call: &Call, result: &Value) -> Value {
         json!({"type":"function_call_output","call_id":call.id,"output":result.to_string()})
     }
@@ -316,9 +310,8 @@ impl Codec for ResponsesCodec {
         cfg: &Settings,
         mut tools: Vec<Value>,
         epoch: &HttpEpoch,
-        history: &[Value],
-        turn: &[Value],
-    ) -> reqwest::RequestBuilder {
+        messages: Vec<Value>,
+    ) -> Result<reqwest::RequestBuilder, ModelError> {
         for tool in &mut tools {
             tool["type"] = json!("function");
             // Preserve optional arguments such as click.button and inspect.target.
@@ -326,8 +319,10 @@ impl Codec for ResponsesCodec {
         }
         let mut body = json!({
             "model":cfg.model, "instructions":super::base_instructions(cfg.motor, epoch.mode(), true), "stream":true,
-            "tools":tools, "input":history.iter().chain(turn).collect::<Vec<_>>(),
+            "store":false, "include":["reasoning.encrypted_content"],
+            "tools":tools,
         });
+        body["input"] = Value::Array(messages);
         if !epoch.prefix.is_empty() {
             body["input"].as_array_mut().unwrap().insert(
                 0,
@@ -338,7 +333,8 @@ impl Codec for ResponsesCodec {
         if let Some(effort) = &self.reasoning_effort {
             body["reasoning"] = json!({"effort":effort});
         }
-        cfg.transport.post("/responses").json(&body)
+        super::verify_client_replay(&body, self.supports_store_false)?;
+        Ok(cfg.transport.post("/responses").json(&body))
     }
 
     fn absorb(&self, reply: &mut Reply, mut record: Value) -> Result<bool, AttemptError> {
@@ -358,40 +354,37 @@ impl Codec for ResponsesCodec {
                 }
                 reply.saw_refusal_delta = false;
             }
-            Some("response.output_item.added" | "response.output_item.done")
-                if record["item"]["type"] == "function_call" =>
-            {
-                reply.function(&record)?
+            Some("response.output_item.added" | "response.output_item.done") => {
+                let item = record["item"].take();
+                reply.item(
+                    output_index(&record)?,
+                    record.get("item_id"),
+                    item,
+                    record["type"] == "response.output_item.done",
+                )?;
             }
             Some(
                 "response.function_call_arguments.delta" | "response.function_call_arguments.done",
             ) => reply.arguments(&record)?,
-            Some("response.output_item.done")
-                if record["item"]["type"] == "message" && record["item"]["role"] == "assistant" =>
-            {
-                let index = record
-                    .get("output_index")
-                    .and_then(Value::as_u64)
-                    .unwrap_or(u64::MAX);
-                let seq = reply.record_seq();
-                reply.has_message = true;
-                reply
-                    .items
-                    .insert((index, seq), CompletedItem::Message(record["item"].take()));
+            Some("response.completed") => {
+                // The terminal array can contain items absent from the stream.
+                // Reconcile calls against their deltas and replay the array once.
+                if let Some(output) = record
+                    .pointer_mut("/response/output")
+                    .and_then(Value::as_array_mut)
+                {
+                    reply.items.clear();
+                    let mut calls = 0;
+                    for (index, item) in output.drain(..).enumerate() {
+                        calls += usize::from(item["type"] == "function_call");
+                        reply.item(Some(index as u64), None, item, true)?;
+                    }
+                    if calls != reply.calls.len() {
+                        return Err(invalid_response().into());
+                    }
+                }
+                return Ok(true);
             }
-            // Reasoning deltas are private. Replay completed reasoning items with calls.
-            Some("response.output_item.done") if record["item"]["type"] == "reasoning" => {
-                let index = record
-                    .get("output_index")
-                    .and_then(Value::as_u64)
-                    .unwrap_or(u64::MAX);
-                let seq = reply.record_seq();
-                reply.items.insert(
-                    (index, seq),
-                    CompletedItem::Reasoning(record["item"].take()),
-                );
-            }
-            Some("response.completed") => return Ok(true),
             Some("response.failed") => {
                 let error = &record["response"]["error"];
                 let err = AttemptError::provider(
@@ -418,5 +411,51 @@ impl Codec for ResponsesCodec {
             ));
         }
         Ok(reply.stage())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn replay_keeps_opaque_items_in_output_order_with_or_without_calls() {
+        let codec = ResponsesCodec {
+            reasoning_effort: None,
+            supports_store_false: true,
+        };
+        let reasoning = json!({"type":"reasoning","id":"rs","encrypted_content":"opaque"});
+        let timing = json!({"type":"timing","elapsed_ms":12});
+        let call = json!({"type":"function_call","id":"fc","call_id":"c","name":"inspect",
+                          "arguments":"{}","status":"completed"});
+        let message =
+            json!({"type":"message","role":"assistant","phase":"final_answer","content":[]});
+        for items in [
+            vec![reasoning.clone(), timing.clone(), message.clone()],
+            vec![reasoning, call, timing, message],
+        ] {
+            let mut reply = Reply::default();
+            for (index, item) in items.iter().enumerate().rev() {
+                let record =
+                    json!({"type":"response.output_item.done","output_index":index,"item":item});
+                codec
+                    .absorb(&mut reply, record)
+                    .map_err(|e| e.error)
+                    .unwrap();
+            }
+            let assistant = codec.finish(reply, true, false).unwrap();
+            assert_eq!(assistant.items, items);
+            assert!(assistant.text.is_empty());
+
+            let mut reply = Reply::default();
+            let completed = json!({"type":"response.completed","response":{"output":items}});
+            assert!(
+                codec
+                    .absorb(&mut reply, completed)
+                    .map_err(|e| e.error)
+                    .unwrap()
+            );
+            assert_eq!(codec.finish(reply, true, false).unwrap().items, items);
+        }
     }
 }

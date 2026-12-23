@@ -119,6 +119,30 @@ pub struct RenderedScene {
     pub layout: PillLayout,
 }
 
+impl Scene {
+    pub(super) fn apply_layer(&mut self, layer: &AnnotationLayer) {
+        // NormalizedRect::resolve already produces an absolute Box. Only
+        // points still need the original (possibly signed) reference frame.
+        self.bounds = layer.source_bounds;
+        if self.shapes != layer.shapes {
+            self.shapes.clone_from(&layer.shapes);
+        }
+    }
+}
+
+impl HudContext {
+    pub(super) fn source_topology(&self) -> Option<u64> {
+        self.annotations
+            .as_ref()
+            .and_then(|layer| layer.topology_revision)
+            .or_else(|| {
+                self.pointer_hint
+                    .as_ref()
+                    .map(|hint| hint.topology_revision)
+            })
+    }
+}
+
 pub(super) struct Renderer {
     pub(super) fonts: FontSystem,
     cache: SwashCache,
@@ -802,14 +826,20 @@ impl Renderer {
                 ),
                 OverlayShape::Arrow { from, to } => arrow(pos(*from)?, pos(*to)?, 1.),
                 OverlayShape::Label { at, text } => {
-                    let (x, y) = pos(*at)?;
-                    let anchor = (workspace.x + x as i32, workspace.y + y as i32);
+                    let anchor = at
+                        .to_pixel(scene.bounds)
+                        .map_err(|e| OverlayError::Backend(e.to_string()))?;
+                    // Never clamp a departed display's label onto a different one.
+                    if !workspace.contains(anchor.0, anchor.1) {
+                        continue;
+                    }
+                    let (x, y) = (anchor.0 - workspace.x, anchor.1 - workspace.y);
                     let scale = self.scale_at(anchor, scale);
                     let area = self.area(workspace, anchor);
                     let (width, height) = label_size(&mut self.fonts, text, scale, area, false);
                     let b = Rect {
-                        x: (x as i32).clamp(area.x, area.x + (area.width - width) as i32),
-                        y: (y as i32).clamp(area.y, area.y + (area.height - height) as i32),
+                        x: x.clamp(area.x, area.x + (area.width - width) as i32),
+                        y: y.clamp(area.y, area.y + (area.height - height) as i32),
                         width,
                         height,
                     };
@@ -1193,6 +1223,29 @@ impl Renderer {
         if let Some(mark) = &layout.recording {
             self.recording_mark(&mut p, layout, mark);
         }
+        if layout.sharing {
+            let badge = Rect {
+                x: px(14.) as i32,
+                y: p.height()
+                    .saturating_sub(px(if layout.recording.is_some() { 39. } else { 21. }))
+                    as i32,
+                width: px(48.),
+                height: px(16.),
+            };
+            let path = rounded(badge, 5. * s).ok_or_else(OverlayError::sharing_unavailable)?;
+            fill(&mut p, &path, AMBER);
+            if self.text(
+                &mut p,
+                badge,
+                I18nCatalog::new(layout.locale).text(MsgKey::FrameTapLiveBadge),
+                COAL,
+                (12. * s, Weight::BOLD, Align::Center),
+                false,
+            ) == 0
+            {
+                return Err(OverlayError::sharing_unavailable());
+            }
+        }
         if let Some(b) = layout.stop {
             let square = Rect {
                 x: b.x + px(8.) as i32,
@@ -1357,7 +1410,8 @@ impl Renderer {
             let (x, y) = point(p);
             if let Some(ring) = PathBuilder::from_circle(x, y, 10.) {
                 marks.mark(&ring, 4.);
-                outline(marks.pixels, &ring);
+                stroke(marks.pixels, &ring, COAL, 4.);
+                stroke(marks.pixels, &ring, GLASS_GLOW, 2.);
             }
         }
         // #7DD3FC. Taper by sample order even for a single burst of equal timestamps.

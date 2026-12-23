@@ -3,11 +3,14 @@ use serde::{Deserialize, Serialize};
 use std::{
     fs,
     hash::{DefaultHasher, Hash, Hasher},
-    io::{self, Read},
+    io::{self, Read, Write},
     path::{Path, PathBuf},
 };
 
 use super::credentials;
+use crate::private_fs::{
+    create_private, create_private_dir, open_private, open_private_upgrading, reject_link,
+};
 
 super::local_id!(MemoryProfileId);
 
@@ -146,8 +149,7 @@ impl MemoryStore {
         if let Some(root) = dir.parent() {
             reject_link(root)?;
         }
-        reject_link(dir)?;
-        fs::create_dir_all(dir)?;
+        create_private_dir(dir)?;
         reject_link(&credentials::sibling(&self.path, "lock"))?;
         credentials::lock(&self.path)
     }
@@ -165,31 +167,12 @@ impl MemoryStore {
         Ok(())
     }
 
-    fn read_private(path: &Path) -> io::Result<Option<(String, fs::Metadata)>> {
-        let Some(meta) = reject_link(path)? else {
-            return Ok(None);
+    fn read_private(opened: io::Result<fs::File>) -> io::Result<Option<(String, fs::Metadata)>> {
+        let file = match opened {
+            Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(None),
+            result => result?,
         };
-        if !meta.is_file() {
-            return Err(io::ErrorKind::InvalidData.into());
-        }
-        let file = fs::File::open(path)?;
         let meta = file.metadata()?;
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::MetadataExt;
-            let uid = std::process::Command::new("/usr/bin/id")
-                .arg("-u")
-                .output()?;
-            if !uid.status.success()
-                || String::from_utf8_lossy(&uid.stdout).trim() != meta.uid().to_string()
-                || meta.mode() & 0o777 != 0o600
-                || meta.nlink() != 1
-            {
-                return Err(io::ErrorKind::PermissionDenied.into());
-            }
-        }
-        #[cfg(windows)]
-        check_owner_acl(path)?;
         let mut text = String::new();
         file.take((Self::MAX_CHARS * 4 + 1) as u64)
             .read_to_string(&mut text)?;
@@ -199,7 +182,8 @@ impl MemoryStore {
 
     fn read_locked(&self) -> io::Result<MemorySnapshot> {
         let mut hash = DefaultHasher::new();
-        let text = if let Some((text, meta)) = Self::read_private(&self.path)? {
+        let existing = open_private_upgrading(&self.path);
+        let text = if let Some((text, meta)) = Self::read_private(existing)? {
             #[cfg(unix)]
             {
                 use std::os::unix::fs::MetadataExt;
@@ -223,6 +207,20 @@ impl MemoryStore {
         self.read_locked()
     }
 
+    fn write_copy(&self, text: &str, extension: &str) -> io::Result<PathBuf> {
+        let path =
+            credentials::sibling(&self.path, format!("{}.{extension}", uuid::Uuid::new_v4()));
+        let mut file = create_private(&path)?;
+        let result = file
+            .write_all(text.as_bytes())
+            .and_then(|()| file.sync_all());
+        drop(file);
+        result.inspect_err(|_| {
+            let _ = fs::remove_file(&path);
+        })?;
+        Ok(path)
+    }
+
     /// Edit a private copy without holding the profile lock while the editor runs.
     /// If saving fails, the error includes the validated copy's path.
     pub fn edit_with<F>(&self, editor: F) -> io::Result<MemorySnapshot>
@@ -230,9 +228,8 @@ impl MemoryStore {
         F: FnOnce(&Path) -> io::Result<()>,
     {
         let snapshot = self.load()?;
-        let draft = credentials::sibling(&self.path, format!("{}.md", uuid::Uuid::new_v4()));
-        credentials::write_new(&draft, snapshot.text.as_bytes())?;
-        let result = match editor(&draft).and_then(|()| Self::read_private(&draft)) {
+        let draft = self.write_copy(&snapshot.text, "md")?;
+        let result = match editor(&draft).and_then(|()| Self::read_private(open_private(&draft))) {
             Err(error) => Err(error),
             Ok(None) => Err(io::ErrorKind::NotFound.into()),
             Ok(Some((text, _))) if text == snapshot.text => Ok(snapshot),
@@ -316,45 +313,10 @@ impl MemoryStore {
                 "Memory changed while editing. Reload before saving.",
             ));
         }
-        credentials::replace(&self.path, text.as_bytes())?;
+        let temp = self.write_copy(text, "tmp")?;
+        fs::rename(&temp, &self.path).inspect_err(|_| {
+            let _ = fs::remove_file(&temp);
+        })?;
         self.read_locked()
     }
-}
-
-fn reject_link(path: &Path) -> io::Result<Option<fs::Metadata>> {
-    let meta = match path.symlink_metadata() {
-        Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(None),
-        result => result?,
-    };
-    #[cfg(windows)]
-    {
-        use std::os::windows::fs::MetadataExt;
-        if meta.file_attributes() & 0x400 != 0 {
-            return Err(io::ErrorKind::PermissionDenied.into());
-        }
-    }
-    if meta.is_symlink() {
-        return Err(io::ErrorKind::PermissionDenied.into());
-    }
-    Ok(Some(meta))
-}
-
-#[cfg(windows)]
-fn check_owner_acl(path: &Path) -> io::Result<()> {
-    // See credentials::owner_acl: keep a PowerShell 7 PSModulePath out of 5.1.
-    let status = std::process::Command::new("powershell.exe")
-        .env_remove("PSModulePath")
-        .args(["-NoProfile", "-NonInteractive", "-Command", r#"
-        $ErrorActionPreference = 'Stop'
-        $sid = [Security.Principal.WindowsIdentity]::GetCurrent().User
-        $acl = Get-Acl -LiteralPath $env:DESKDIVE_ACL_PATH
-        if (!$acl.AreAccessRulesProtected -or $acl.GetOwner([Security.Principal.SecurityIdentifier]) -ne $sid) {exit 1}
-        foreach ($rule in $acl.GetAccessRules($true,$true,[Security.Principal.SecurityIdentifier])) {
-            if ($rule.IdentityReference -ne $sid) {exit 1}
-        }
-        "#]).env("DESKDIVE_ACL_PATH", path).status()?;
-    if !status.success() {
-        return Err(io::ErrorKind::PermissionDenied.into());
-    }
-    Ok(())
 }

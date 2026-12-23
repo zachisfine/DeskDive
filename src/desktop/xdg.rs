@@ -82,6 +82,16 @@ pub(crate) fn parse_desktop_entry_section(content: &str) -> Option<BTreeMap<Stri
     saw_desktop.then_some(values)
 }
 
+pub(crate) async fn resolve_launch_target(target: String) -> Result<String, DesktopError> {
+    tokio::task::spawn_blocking(move || {
+        let desktops = std::env::var("XDG_CURRENT_DESKTOP").unwrap_or_default();
+        let dirs = application_dirs();
+        resolve_app_id(&target, &dirs, &desktops)
+    })
+    .await
+    .map_err(|err| DesktopError::Unavailable(err.to_string()))
+}
+
 /// The desktop entry id for an app named as users see it ("Brave" ->
 /// "brave-browser"), since gtk-launch only accepts ids. An exact id is kept;
 /// otherwise the application entry shown on `desktops` (`XDG_CURRENT_DESKTOP`)
@@ -91,11 +101,14 @@ pub(crate) fn parse_desktop_entry_section(content: &str) -> Option<BTreeMap<Stri
 /// one. Without a match the target is returned unchanged.
 pub(crate) fn resolve_app_id(target: &str, dirs: &[PathBuf], desktops: &str) -> String {
     let target = target.trim();
-    if dirs
-        .iter()
-        .any(|dir| dir.join(format!("{target}.desktop")).is_file())
+    let exact = target.strip_suffix(".desktop").unwrap_or(target);
+    if !exact.is_empty()
+        && !exact.contains('/')
+        && dirs
+            .iter()
+            .any(|dir| dir.join(format!("{exact}.desktop")).is_file())
     {
-        return target.to_owned();
+        return exact.to_owned();
     }
     let wanted = target.to_lowercase();
     let mut seen = BTreeSet::new();
@@ -114,6 +127,9 @@ pub(crate) fn resolve_app_id(target: &str, dirs: &[PathBuf], desktops: &str) -> 
                 continue;
             };
             if !seen.insert(id.to_owned()) {
+                continue;
+            }
+            if !std::fs::metadata(&path).is_ok_and(|m| m.is_file()) {
                 continue;
             }
             let Some(names) = std::fs::read_to_string(&path)
@@ -213,6 +229,34 @@ mod tests {
             }
         }
         (root, dirs)
+    }
+
+    #[test]
+    fn exact_desktop_filename_resolves_only_inside_application_dirs() {
+        let (root, dirs) = entries(&[], &[("org.gnome.Calculator", "Name=Calculator")]);
+        std::fs::write(root.path().join("x.desktop"), "").unwrap();
+        assert_eq!(
+            resolve_app_id("org.gnome.Calculator.desktop", &dirs, ""),
+            "org.gnome.Calculator"
+        );
+        assert_eq!(resolve_app_id("../x.desktop", &dirs, ""), "../x.desktop");
+    }
+
+    #[test]
+    fn desktop_symlink_to_fifo_does_not_block_name_lookup() {
+        let (root, dirs) = entries(&[], &[("org.gnome.Calculator", "Name=Calculator")]);
+        let fifo = root.path().join("pipe");
+        let path = std::ffi::CString::new(fifo.as_os_str().as_encoded_bytes()).unwrap();
+        // SAFETY: path is a live, NUL-terminated pathname.
+        assert_eq!(unsafe { libc::mkfifo(path.as_ptr(), 0o600) }, 0);
+        std::os::unix::fs::symlink(fifo, dirs[0].join("pipe.desktop")).unwrap();
+
+        let (tx, rx) = std::sync::mpsc::channel();
+        std::thread::spawn(move || tx.send(resolve_app_id("Calculator", &dirs, "")).unwrap());
+        assert_eq!(
+            rx.recv_timeout(std::time::Duration::from_secs(2)).unwrap(),
+            "org.gnome.Calculator"
+        );
     }
 
     #[test]

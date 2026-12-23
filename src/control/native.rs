@@ -120,6 +120,24 @@ pub(super) async fn reconcile_foreground(
     }
 }
 
+pub(super) async fn dispatch(
+    work: &work::Work,
+    intent: &str,
+    target: &str,
+) -> Result<DispatchDisposition, ControlError> {
+    #[cfg(windows)]
+    if intent == "open_url" {
+        return work
+            .wait(
+                work.desktop
+                    .open_url(target, work.ctx.cancellation_token.clone()),
+            )
+            .await;
+    }
+    work.wait(launch(intent, target)).await?;
+    Ok(DispatchDisposition::Dispatched)
+}
+
 pub(super) async fn launch(intent: &str, target: &str) -> Result<(), ControlError> {
     #[cfg(target_os = "windows")]
     if intent == "launch_app" {
@@ -145,7 +163,7 @@ pub(super) async fn launch(intent: &str, target: &str) -> Result<(), ControlErro
     Ok(())
 }
 
-fn launcher(intent: &str, target: &str) -> Result<Command, ControlError> {
+pub(super) fn validate_target(intent: &str, target: &str) -> Result<(), ControlError> {
     if target.trim().is_empty()
         || target.trim().starts_with('-')
         || target.contains(char::is_control)
@@ -166,6 +184,11 @@ fn launcher(intent: &str, target: &str) -> Result<Command, ControlError> {
             "Expected an application name".into(),
         ));
     }
+    Ok(())
+}
+
+fn launcher(intent: &str, target: &str) -> Result<Command, ControlError> {
+    validate_target(intent, target)?;
     #[cfg(target_os = "windows")]
     if intent == "launch_app" {
         crate::desktop::win32_plan::app_target(target)
@@ -178,19 +201,6 @@ fn launcher(intent: &str, target: &str) -> Result<Command, ControlError> {
     let mut command;
     #[cfg(target_os = "linux")]
     {
-        // gtk-launch needs a desktop entry id, not the name users see.
-        let resolved;
-        let target = if intent == "launch_app" {
-            let desktops = std::env::var("XDG_CURRENT_DESKTOP").unwrap_or_default();
-            resolved = crate::desktop::xdg::resolve_app_id(
-                target,
-                &crate::desktop::xdg::application_dirs(),
-                &desktops,
-            );
-            resolved.as_str()
-        } else {
-            target
-        };
         command = match intent {
             "open_url" => Command::new("xdg-open"),
             "launch_app" => Command::new("gtk-launch"),
@@ -223,14 +233,9 @@ fn launcher(intent: &str, target: &str) -> Result<Command, ControlError> {
                 "if (!(New-Object -ComObject WScript.Shell).AppActivate($env:DESKDIVE_FOCUS)) { exit 1 }",
             ]);
         } else {
-            command = Command::new("powershell.exe");
-            command.env_remove("PSModulePath");
-            command.env("DESKDIVE_URL", target).args([
-                "-NoProfile",
-                "-NonInteractive",
-                "-Command",
-                "try { Start-Process -FilePath $env:DESKDIVE_URL -ErrorAction Stop; exit 0 } catch { exit 1 }",
-            ]);
+            return Err(ControlError::InvalidRequest(
+                "Native URL dispatch required".into(),
+            ));
         }
     }
     #[cfg(not(any(target_os = "macos", target_os = "linux", target_os = "windows")))]
@@ -294,109 +299,10 @@ mod tests {
 
     #[cfg(target_os = "windows")]
     #[test]
-    fn windows_focus_and_url_use_expected_native_commands() {
+    fn windows_launcher_is_focus_only() {
         let focus = launcher("focus_window", "Notepad").unwrap();
         assert_eq!(focus.as_std().get_program(), "powershell.exe");
-        let url = launcher("open_url", "https://example.org").unwrap();
-        let url_cmd = url.as_std();
-        assert_eq!(url_cmd.get_program(), "powershell.exe");
-        let url_envs: Vec<_> = url_cmd.get_envs().collect();
-        assert!(url_envs.contains(&(
-            std::ffi::OsStr::new("DESKDIVE_URL"),
-            Some(std::ffi::OsStr::new("https://example.org"))
-        )));
-        assert!(url_envs.contains(&(std::ffi::OsStr::new("PSModulePath"), None)));
-        assert!(crate::desktop::win32_plan::app_target(r#""C:\Tools\My App.exe""#).is_ok());
-    }
-
-    #[cfg(target_os = "windows")]
-    fn windows_open_url_invocation(command: &Command) -> (String, std::ffi::OsString) {
-        let std_cmd = command.as_std();
-        assert_eq!(std_cmd.get_program(), "powershell.exe");
-        let args: Vec<_> = std_cmd.get_args().collect();
-        let pos = args
-            .iter()
-            .position(|arg| *arg == "-Command")
-            .expect("missing -Command argument");
-        let script = args[pos + 1]
-            .to_str()
-            .expect("non-UTF-8 PowerShell script")
-            .to_owned();
-        let envs: Vec<_> = std_cmd.get_envs().collect();
-        assert!(envs.contains(&(std::ffi::OsStr::new("PSModulePath"), None)));
-        let url = envs
-            .iter()
-            .find_map(|(k, v)| (*k == std::ffi::OsStr::new("DESKDIVE_URL")).then_some(*v))
-            .flatten()
-            .expect("missing DESKDIVE_URL environment variable")
-            .to_os_string();
-        (script, url)
-    }
-
-    #[cfg(target_os = "windows")]
-    #[test]
-    fn windows_open_url_dispatches_and_preserves_query_separators() {
-        let target = "https://example.org/search?a=1&b=2";
-        let command = launcher("open_url", target).unwrap();
-        let (script, env_url) = windows_open_url_invocation(&command);
-        let dir = tempfile::tempdir().unwrap();
-        let capture = dir.path().join("captured-url.txt");
-        let wrapped = format!(
-            "function Start-Process {{ \
-                [CmdletBinding()] \
-                param([Parameter(Mandatory=$true)][string]$FilePath) \
-                if ($PSBoundParameters['ErrorAction'] -ne 'Stop') {{ throw 'expected -ErrorAction Stop' }} \
-                Set-Content -LiteralPath $env:DESKDIVE_CAPTURE -Value $FilePath -NoNewline \
-            }}; \
-            {script}"
-        );
-        let status = std::process::Command::new(command.as_std().get_program())
-            .env_remove("PSModulePath")
-            .env("DESKDIVE_URL", &env_url)
-            .env("DESKDIVE_CAPTURE", &capture)
-            .args(["-NoProfile", "-NonInteractive", "-Command", &wrapped])
-            .stdin(Stdio::null())
-            .stdout(Stdio::null())
-            .stderr(Stdio::null())
-            .status()
-            .unwrap();
-        assert!(status.success(), "expected zero exit code, got {status}");
-        assert_eq!(std::fs::read_to_string(&capture).unwrap(), target);
-    }
-
-    #[cfg(target_os = "windows")]
-    #[test]
-    fn windows_open_url_propagates_nonzero_exit_on_failure() {
-        let target = "https://example.org/fail?a=1&b=2";
-        let command = launcher("open_url", target).unwrap();
-        let (script, env_url) = windows_open_url_invocation(&command);
-        let dir = tempfile::tempdir().unwrap();
-        let marker = dir.path().join("invoked.txt");
-        let wrapped = format!(
-            "function Start-Process {{ \
-                [CmdletBinding()] \
-                param([Parameter(Mandatory=$true)][string]$FilePath) \
-                if ($PSBoundParameters['ErrorAction'] -ne 'Stop') {{ throw 'expected -ErrorAction Stop' }} \
-                Set-Content -LiteralPath $env:DESKDIVE_CAPTURE -Value $FilePath -NoNewline; \
-                throw 'simulated Start-Process failure' \
-            }}; \
-            {script}"
-        );
-        let status = std::process::Command::new(command.as_std().get_program())
-            .env_remove("PSModulePath")
-            .env("DESKDIVE_URL", &env_url)
-            .env("DESKDIVE_CAPTURE", &marker)
-            .args(["-NoProfile", "-NonInteractive", "-Command", &wrapped])
-            .stdin(Stdio::null())
-            .stdout(Stdio::null())
-            .stderr(Stdio::null())
-            .status()
-            .unwrap();
-        assert!(
-            !status.success(),
-            "expected nonzero exit code when Start-Process fails, got {status}"
-        );
-        assert_eq!(std::fs::read_to_string(&marker).unwrap(), target);
+        assert!(launcher("open_url", "https://example.org/?a=b&c=d").is_err());
     }
 
     #[test]

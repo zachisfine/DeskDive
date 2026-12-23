@@ -17,10 +17,46 @@ use crate::control::ActionPacing;
 tokio::task_local! {
     // Trajectory rows already carry their own deadlines and interpolation.
     static SAMPLED: ();
+    // Carry the resolved anchor through wrappers without changing legacy Primitive wire shapes.
+    static EDGE: (TargetBinding,Instant,Arc<std::sync::atomic::AtomicBool>);
+    // Carry the native identity through DesktopBackend wrappers for one probe.
+    static ENTRY_WINDOW: std::cell::OnceCell<Option<WindowIdentity>>;
     static MOTION: Box<dyn Fn((i32, i32)) + Send + Sync>;
 }
 
+impl TextEntryEvidence {
+    pub(crate) async fn with_probe<T>(probe: impl Future<Output = T>) -> T {
+        ENTRY_WINDOW.scope(Default::default(), probe).await
+    }
+
+    pub(super) fn sampled_in(self, window: Option<WindowIdentity>) -> Self {
+        let _ = ENTRY_WINDOW.try_with(|slot| slot.set(window));
+        self
+    }
+
+    pub(crate) fn sampled_window(fallback: Option<WindowIdentity>) -> Option<WindowIdentity> {
+        ENTRY_WINDOW
+            .try_with(|slot| slot.get().cloned())
+            .ok()
+            .flatten()
+            .unwrap_or(fallback)
+    }
+}
+
 impl dyn DesktopBackend {
+    pub(crate) async fn with_target<T>(
+        target: TargetBinding,
+        deadline: Instant,
+        dispatched: Arc<std::sync::atomic::AtomicBool>,
+        action: impl Future<Output = T>,
+    ) -> T {
+        EDGE.scope((target, deadline, dispatched), action).await
+    }
+
+    pub(crate) fn sample_timing() -> bool {
+        SAMPLED.try_with(|_| ()).is_ok()
+    }
+
     pub(crate) async fn with_sample_timing<T>(playback: impl Future<Output = T>) -> T {
         SAMPLED.scope((), playback).await
     }
@@ -41,14 +77,51 @@ struct Slot {
     meta: ObservationMeta,
     frame: Option<Arc<RgbaImage>>,
     active_window: Option<WindowInfo>,
+    identity: Option<WindowIdentity>,
+    geometry: Option<WindowGeometry>,
     pointer: Option<PointerState>,
 }
 
 pub(super) trait Driver: Clone + Send + Sync + 'static {
     fn core(&self) -> &DesktopCore;
+    /// Opt in only when exact physical strokes can be released after a layout change.
+    fn supports_bounded_hold(&self) -> bool {
+        false
+    }
     fn monitors(&self) -> Result<Vec<MonitorInfo>, DesktopError>;
     fn capture(&self, bounds: Rect) -> Result<RgbaImage, DesktopError>;
-    fn active_window(&self) -> Result<Option<WindowInfo>, DesktopError>;
+    fn probe_app_exclusion(&self, _source: Rect, _excluded_apps: &[String]) -> AppCoverage {
+        AppCoverage::Uncertain
+    }
+    fn preflight_target<'a>(&'a self, _target: &'a TargetBinding) -> BoxFuture<'a, CheckResult> {
+        Box::pin(std::future::ready(CheckResult::Unavailable))
+    }
+    fn active_window(
+        &self,
+        apps: &[String],
+    ) -> Result<Option<(WindowInfo, WindowIdentity)>, DesktopError>;
+    fn hit_test(
+        &self,
+        _anchor: (i32, i32),
+        _foreground: &WindowIdentity,
+    ) -> Option<WindowIdentity> {
+        None
+    }
+    /// Optional DWM metadata for the exact window sampled at capture.
+    fn visible_frame_bounds(&self, _window: &WindowInfo) -> Option<Rect> {
+        None
+    }
+    fn dispatch_url<'a>(
+        &'a self,
+        _url: &'a str,
+        _cancel: CancellationToken,
+    ) -> BoxFuture<'a, Result<crate::control::DispatchDisposition, DesktopError>> {
+        Box::pin(async {
+            Err(DesktopError::Unavailable(
+                "Native URL dispatch unavailable".into(),
+            ))
+        })
+    }
     fn pointer(&self) -> Result<Option<(i32, i32, bool, bool)>, DesktopError>;
     fn move_to(&self, x: i32, y: i32) -> Result<(), DesktopError>;
     fn button(&self, button: MouseButton, pressed: bool) -> Result<(), DesktopError>;
@@ -71,12 +144,19 @@ pub(super) trait Driver: Clone + Send + Sync + 'static {
     ) -> impl Future<Output = Result<(), DesktopError>> + Send {
         async { Ok(()) }
     }
+    /// Resolve only on down. Keep `PressedKeys<NativeStroke>` in driver state
+    /// shared across clones. Replay saved keycodes and modifier transitions
+    /// on up, even if the layout has changed or a previous rollback failed.
     fn key(&self, key: &str, pressed: bool) -> Result<(), DesktopError>;
     fn paste_chord(&self) -> Vec<String> {
         ctrl_v()
     }
-    /// A layout-dependent key can leave modifiers down if rollback also fails.
+    /// Return PressedKeys::held after a failed down so DesktopCore retains
+    /// residual strokes for ReleasePending and unconditional release retries.
     fn key_needs_release(&self, _key: &str) -> bool {
+        false
+    }
+    fn button_needs_release(&self, _button: MouseButton) -> bool {
         false
     }
     fn type_text(&self, text: &str) -> impl Future<Output = Result<(), DesktopError>> + Send;
@@ -121,6 +201,7 @@ pub(super) async fn type_chars(
 #[derive(Default)]
 pub(super) struct DesktopCore {
     history: Mutex<VecDeque<Slot>>,
+    exclusions: std::sync::OnceLock<Vec<String>>,
     sequence: AtomicU64,
     actions: tokio::sync::Mutex<()>,
     interrupt: Mutex<CancellationToken>,
@@ -224,9 +305,27 @@ fn observe_inner(
         return Err(DesktopError::InvalidInput(format!("max_size {w}x{h}")));
     }
 
+    let apps = driver
+        .core()
+        .exclusions
+        .get()
+        .map(Vec::as_slice)
+        .unwrap_or_default();
+    let coverage = || {
+        if driver.app_coverage(bounds, apps) != AppCoverage::Covered {
+            return Err(DesktopError::Unavailable(
+                "App exclusion coverage failed".into(),
+            ));
+        }
+        Ok(())
+    };
+    coverage()?;
     let frame = driver.capture(bounds)?;
     let captured_at = Instant::now();
-    let active_window = driver.active_window()?;
+    let (active_window, identity) = driver
+        .active_window(apps)?
+        .filter(|(w, _)| !semantic::app_excluded(apps, || w.app.as_deref()))
+        .unzip();
     if frame.dimensions() != (bounds.width, bounds.height) || monitors != driver.monitors()? {
         return Err(DesktopError::Backend("capture geometry".into()));
     }
@@ -255,6 +354,15 @@ fn observe_inner(
     } else {
         frame
     };
+    let geometry = active_window.as_ref().and_then(|window| {
+        Some(WindowGeometry {
+            outer_bounds: window.bounds?,
+            visible_frame_bounds: publish
+                .then(|| driver.visible_frame_bounds(window))
+                .flatten(),
+        })
+    });
+    coverage()?;
     if !publish {
         return Ok(Observation {
             observation_id: 0,
@@ -311,6 +419,8 @@ fn observe_inner(
         },
         frame: cache.then(|| obs.frame.clone()),
         active_window: obs.active_window.clone(),
+        identity,
+        geometry,
         pointer: obs.pointer,
     });
     Ok(obs)
@@ -342,6 +452,31 @@ impl<D: Driver> Action<'_, D> {
         }
     }
 
+    async fn preflight(&self) -> Result<(), DesktopError> {
+        let Ok((pin, deadline, _)) = EDGE.try_with(Clone::clone) else {
+            return self.check();
+        };
+        self.check()?;
+        let check = self.driver.preflight_target(&pin).await;
+        self.check()?;
+        if Instant::now() >= deadline {
+            return Err(DesktopError::Cancelled);
+        }
+        match check {
+            CheckResult::Matched => Ok(()),
+            CheckResult::Changed => Err(DesktopError::Preflight(
+                crate::control::RefusalCode::StaleTarget,
+            )),
+            CheckResult::Unavailable => Err(DesktopError::Preflight(
+                crate::control::RefusalCode::PreflightUnavailable,
+            )),
+        }
+    }
+
+    fn dispatched(&self) {
+        let _ = EDGE.try_with(|(_, _, sent)| sent.store(true, Ordering::Relaxed));
+    }
+
     fn set(&self, input: Held, pressed: bool) -> Result<(), DesktopError> {
         self.set_at(input, pressed, None)
     }
@@ -362,10 +497,22 @@ impl<D: Driver> Action<'_, D> {
             if held.contains(&input) {
                 return Err(DesktopError::InvalidInput(format!("duplicate {input:?}")));
             }
+            held.push(input.clone());
+            drop(held);
             let result = send();
-            if result.is_ok()
-                || matches!(&input, Held::Key(key) if self.driver.key_needs_release(key))
-            {
+            let needs_release = result.is_ok()
+                || match &input {
+                    Held::Key(key) => self.driver.key_needs_release(key),
+                    Held::Button(button) => self.driver.button_needs_release(*button),
+                };
+            if needs_release {
+                self.dispatched();
+            }
+            let mut held = self.driver.core().held.lock().unwrap();
+            if !needs_release {
+                held.retain(|v| v != &input);
+            } else if self.check().is_err() && !held.contains(&input) {
+                // Release raced a down call. Compensate even if the first up succeeded.
                 held.push(input);
             }
             result?;
@@ -497,7 +644,10 @@ impl<D: Driver> Action<'_, D> {
                     self.glide_to(id, target, &monitors).await?;
                 }
             }
-            Primitive::Press { button } => self.set(Held::Button(*button), true)?,
+            Primitive::Press { button } => {
+                self.preflight().await?;
+                self.set(Held::Button(*button), true)?;
+            }
             Primitive::Release { button } => self.set(Held::Button(*button), false)?,
             Primitive::Click {
                 point,
@@ -527,6 +677,7 @@ impl<D: Driver> Action<'_, D> {
                     {
                         return Err(DesktopError::Cancelled);
                     }
+                    self.preflight().await?;
                     self.driver.click_count(i);
                     self.set(Held::Button(*button), true)?;
                     let pressed = Instant::now();
@@ -541,6 +692,7 @@ impl<D: Driver> Action<'_, D> {
                 let from = target_pixel(*from)?;
                 let to = target_pixel(*to)?;
                 self.glide_to(id, from, &monitors).await?;
+                self.preflight().await?;
                 self.set_at(Held::Button(*button), true, Some(from))?;
                 self.travel(id, from, to, &monitors).await?;
                 self.set_at(Held::Button(*button), false, Some(to))?;
@@ -559,8 +711,9 @@ impl<D: Driver> Action<'_, D> {
                             .await?;
                         self.resolve_current(id)?;
                     }
-                    self.check()?;
+                    self.preflight().await?;
                     self.driver.wheel(delta.signum())?;
+                    self.dispatched();
                     self.driver.core().wheel(delta.signum());
                 }
             }
@@ -573,6 +726,7 @@ impl<D: Driver> Action<'_, D> {
                     self.driver
                         .before_key_down(key, &chord[..index], &self.token, &self.interrupted)
                         .await?;
+                    self.preflight().await?;
                     self.set(Held::Key(key.clone()), true)?;
                     tokio::task::yield_now().await;
                 }
@@ -581,6 +735,7 @@ impl<D: Driver> Action<'_, D> {
                 }
             }
             Primitive::Text(text) => {
+                self.preflight().await?;
                 tokio::select! {
                     biased;
                     _ = self.token.cancelled() => return Err(DesktopError::Cancelled),
@@ -594,6 +749,146 @@ impl<D: Driver> Action<'_, D> {
 }
 
 impl<D: Driver> DesktopBackend for D {
+    fn supports_hold(&self) -> bool {
+        let caps = self.caps();
+        self.supports_bounded_hold()
+            && caps.input_injection
+            && caps.physical_input_monitoring
+            && caps.intervention.is_some()
+    }
+
+    fn press_group(
+        &self,
+        inputs: crate::control::HeldGroup,
+        target: TargetBinding,
+        token: CancellationToken,
+    ) -> BoxFuture<'_, Result<(), DesktopError>> {
+        if !self.supports_hold() {
+            return Box::pin(async { Err(DesktopError::Unavailable("Hold unavailable".into())) });
+        }
+        let driver = self.clone();
+        let interrupted = self.core().interrupt.lock().unwrap().clone();
+        Box::pin(async move {
+            let _serial = self.core().actions.lock().await;
+            for edge in inputs.edges() {
+                if token.is_cancelled() || interrupted.is_cancelled() {
+                    return Err(DesktopError::Cancelled);
+                }
+                let key = match &edge {
+                    crate::control::HeldInput::Key(k) => Some(k.clone()),
+                    crate::control::HeldInput::Modifier(m) => Some(m.name().into()),
+                    _ => None,
+                };
+                let input = if let Some(key) = key {
+                    let held = driver
+                        .core()
+                        .held()
+                        .into_iter()
+                        .filter_map(|item| match item {
+                            Held::Key(k) => Some(k),
+                            _ => None,
+                        })
+                        .collect::<Vec<_>>();
+                    driver
+                        .before_key_down(&key, &held, &token, &interrupted)
+                        .await?;
+                    Held::Key(key)
+                } else if let crate::control::HeldInput::Button(button) = edge {
+                    let (x, y) = target.anchor.ok_or(DesktopError::StaleObservation(0))?;
+                    driver.move_to(x, y)?;
+                    Held::Button(button)
+                } else {
+                    unreachable!()
+                };
+                if driver.preflight_target(&target).await != CheckResult::Matched {
+                    return Err(DesktopError::Preflight(
+                        crate::control::RefusalCode::StaleTarget,
+                    ));
+                }
+                let action = Action {
+                    driver: &driver,
+                    token: token.clone(),
+                    interrupted: interrupted.clone(),
+                    armed: false,
+                    pacing: ActionPacing::Standard,
+                };
+                action.set_at(input, true, target.anchor)?;
+            }
+            Ok(())
+        })
+    }
+
+    fn held_inputs(&self) -> Option<crate::control::HeldInputs> {
+        use crate::control::{HeldInput, HeldInputState, HeldInputs};
+        let mut result = HeldInputs::default();
+        for item in self.core().held() {
+            result.state = HeldInputState::ReleasePending;
+            result.unresolved.push(match item {
+                Held::Key(k) => HeldInput::Key(k),
+                Held::Button(b) => HeldInput::Button(b),
+            });
+        }
+        Some(result)
+    }
+
+    fn configure_exclusions(&self, apps: &[String]) -> Result<(), DesktopError> {
+        if !apps.is_empty() && self.core().exclusions.get_or_init(|| apps.to_vec()) != apps {
+            return Err(DesktopError::Unavailable(
+                "Desktop already bound to another privacy policy".into(),
+            ));
+        }
+        Ok(())
+    }
+
+    fn app_coverage(&self, source: Rect, excluded_apps: &[String]) -> AppCoverage {
+        if excluded_apps.is_empty() {
+            AppCoverage::Covered
+        } else {
+            self.probe_app_exclusion(source, excluded_apps)
+        }
+    }
+
+    fn window_identity(&self, frame: &Observation) -> Option<WindowIdentity> {
+        self.core()
+            .history
+            .lock()
+            .unwrap()
+            .iter()
+            .find(|slot| slot.meta.observation_id == frame.observation_id)?
+            .identity
+            .clone()
+    }
+
+    fn hit_window(
+        &self,
+        anchor: (i32, i32),
+        foreground: &WindowIdentity,
+    ) -> Option<WindowIdentity> {
+        self.hit_test(anchor, foreground)
+    }
+
+    fn window_geometry(&self, observation_id: u64) -> Option<WindowGeometry> {
+        self.core()
+            .history
+            .lock()
+            .unwrap()
+            .iter()
+            .find(|slot| slot.meta.observation_id == observation_id)?
+            .geometry
+    }
+
+    fn open_url<'a>(
+        &'a self,
+        url: &'a str,
+        cancel: CancellationToken,
+    ) -> BoxFuture<'a, Result<crate::control::DispatchDisposition, DesktopError>> {
+        self.dispatch_url(url, cancel)
+    }
+
+    fn preflight<'a>(&'a self, target: &'a TargetBinding) -> BoxFuture<'a, CheckResult> {
+        self.preflight_target(target)
+    }
+
     fn observe(&self, request: CaptureRequest) -> BoxFuture<'_, Result<Observation, DesktopError>> {
         let driver = self.clone();
         Box::pin(async move {
@@ -690,7 +985,13 @@ impl<D: Driver> DesktopBackend for D {
     }
 
     fn list_windows(&self) -> BoxFuture<'_, Result<Option<Vec<FocusCandidate>>, DesktopError>> {
-        Box::pin(Driver::list_windows(self))
+        Box::pin(async move {
+            let mut windows = Driver::list_windows(self).await?;
+            if let (Some(apps), Some(list)) = (self.core().exclusions.get(), &mut windows) {
+                list.retain(|w| !w.excluded(apps));
+            }
+            Ok(windows)
+        })
     }
 
     fn focus_window_by_id(&self, id: &str) -> BoxFuture<'_, Result<bool, DesktopError>> {
@@ -703,6 +1004,61 @@ impl<D: Driver> DesktopBackend for D {
 mod tests {
     use super::*;
     use std::sync::atomic::AtomicBool;
+
+    #[test]
+    fn only_physical_non_repeat_f8_edges_change_the_latch() {
+        use InputSource::*;
+        let mut f8 = PhysicalF8::default();
+        assert_eq!(f8.edge(Synthetic, true, false), None);
+        assert_eq!(f8.edge(Physical, true, true), None);
+        for pressed in [true, false] {
+            assert_eq!(
+                f8.edge(Physical, pressed, false),
+                Some(InputKind::Key {
+                    key: "F8".into(),
+                    pressed
+                })
+            );
+            assert_eq!(f8.edge(Physical, pressed, false), None);
+            assert_eq!(f8.edge(ExternalInjected, !pressed, false), None);
+            assert_eq!(f8.edge(Physical, !pressed, true), None);
+        }
+    }
+
+    #[cfg(all(target_os = "linux", feature = "wayland"))]
+    #[test]
+    fn wayland_requires_independent_native_proofs() {
+        let mut proof = WaylandEvidence {
+            compositor_authorized: true,
+            pointer_verified: true,
+            release_verified: true,
+            live_takeover: Some(InterventionCapability {
+                source: InterventionSource::XInput2,
+                relinquishment_bound: Duration::from_millis(100),
+            }),
+            ..Default::default()
+        };
+        assert!(!proof.capabilities(true).input_injection);
+        proof.live_takeover.as_mut().unwrap().source = InterventionSource::Evdev;
+        assert!(!proof.capabilities(false).input_injection);
+        assert!(proof.capabilities(true).input_injection);
+        assert!(!proof.supports_hold(true));
+        assert!(!proof.supports_confirmation(true));
+    }
+
+    #[test]
+    fn empty_exclusion_skips_probe_and_unknown_coverage_fails_closed() {
+        let driver = FakeDesktop::new();
+        let source = driver.monitors().unwrap()[0].bounds;
+        assert_eq!(
+            driver.check_app_exclusion(source, &[]),
+            CheckResult::Matched
+        );
+        assert_eq!(
+            driver.check_app_exclusion(source, &["private".into()]),
+            CheckResult::Unavailable
+        );
+    }
 
     #[derive(Clone, Default)]
     struct PartialPress {
@@ -721,7 +1077,10 @@ mod tests {
         fn capture(&self, bounds: Rect) -> Result<RgbaImage, DesktopError> {
             self.desktop.capture(bounds)
         }
-        fn active_window(&self) -> Result<Option<WindowInfo>, DesktopError> {
+        fn active_window(
+            &self,
+            _: &[String],
+        ) -> Result<Option<(WindowInfo, WindowIdentity)>, DesktopError> {
             Ok(None)
         }
         fn pointer(&self) -> Result<Option<(i32, i32, bool, bool)>, DesktopError> {
@@ -767,6 +1126,7 @@ mod tests {
     #[tokio::test]
     async fn release_all_retries_residual_strokes_after_a_failed_press_and_rollback() {
         let driver = PartialPress::default();
+        assert!(!driver.supports_hold());
         let frame = driver.observe(CaptureRequest::default()).await.unwrap();
         let chord = Primitive::Key {
             chord: vec!["!".into()],
@@ -778,10 +1138,15 @@ mod tests {
                 .is_err()
         );
         assert!(driver.modifier_down.load(Ordering::Relaxed));
+        assert_eq!(
+            driver.held_inputs().unwrap().state,
+            crate::control::HeldInputState::ReleasePending
+        );
         assert!(driver.release_all_inputs().await.is_err());
         driver.can_release.store(true, Ordering::Relaxed);
         driver.release_all_inputs().await.unwrap();
         assert!(!driver.modifier_down.load(Ordering::Relaxed));
+        assert!(driver.held_inputs().unwrap().clear());
         driver.release_all_inputs().await.unwrap();
     }
 
@@ -803,7 +1168,10 @@ mod tests {
         fn capture(&self, bounds: Rect) -> Result<RgbaImage, DesktopError> {
             self.desktop.capture(bounds)
         }
-        fn active_window(&self) -> Result<Option<WindowInfo>, DesktopError> {
+        fn active_window(
+            &self,
+            _: &[String],
+        ) -> Result<Option<(WindowInfo, WindowIdentity)>, DesktopError> {
             Ok(None)
         }
         fn pointer(&self) -> Result<Option<(i32, i32, bool, bool)>, DesktopError> {

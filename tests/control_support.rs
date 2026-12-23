@@ -52,7 +52,10 @@ impl<T> Events<T> {
 
 #[derive(Default)]
 pub struct Harness {
+    pub preflight: Mutex<VecDeque<CheckResult>>,
+    pub probes: Mutex<Vec<Option<(i32, i32)>>>,
     pub preview_surface: FakeOverlay,
+    pub retain_card: AtomicBool,
     pub input: Events<InputEvent>,
     pub review_scroll: AtomicU64,
     pub hud: Events<OverlayEvent>,
@@ -75,6 +78,7 @@ pub struct Harness {
     pub observations: Mutex<VecDeque<Observation>>,
     pub pixel: AtomicU8,
     pub window: AtomicU64,
+    pub entry: Option<TextEntryEvidence>,
     pub fail_capture: AtomicBool,
     /// Capture works, but nothing can be injected, as on native Wayland today.
     pub capture_only: AtomicBool,
@@ -83,6 +87,7 @@ pub struct Harness {
     pub restore_gate: tokio::sync::Mutex<()>,
     pub stall_prompt: AtomicBool,
     pub stall_canvas: AtomicBool,
+    pub pointer_hint: Mutex<Option<deskdive::host::PointerHint>>,
     pub pointing_cue: Mutex<Option<NormPoint>>,
     pub applied: Mutex<Vec<(u64, Primitive)>>,
     pub scenes: Mutex<Vec<Scene>>,
@@ -180,6 +185,21 @@ pub fn envelope(status: &ControlStatus) -> Envelope {
 }
 
 impl DesktopBackend for Harness {
+    fn text_entry_evidence(&self) -> BoxFuture<'_, Result<TextEntryEvidence, DesktopError>> {
+        Box::pin(async { Ok(self.entry.clone().unwrap_or(TextEntryEvidence::Clear)) })
+    }
+
+    fn preflight<'a>(&'a self, pin: &'a TargetBinding) -> BoxFuture<'a, CheckResult> {
+        self.probes.lock().unwrap().push(pin.anchor);
+        Box::pin(std::future::ready(
+            self.preflight
+                .lock()
+                .unwrap()
+                .pop_front()
+                .unwrap_or(CheckResult::Matched),
+        ))
+    }
+
     fn observe(&self, request: CaptureRequest) -> BoxFuture<'_, Result<Observation, DesktopError>> {
         Box::pin(async move {
             self.log("observe");
@@ -289,6 +309,14 @@ impl DesktopBackend for Harness {
 }
 
 impl Overlay for Harness {
+    fn active_trusted(&self) -> Option<TrustedPresentation> {
+        self.retain_card
+            .load(Ordering::Relaxed)
+            .then(|| TrustedPresentation::DesktopReview {
+                prompt: self.last_review(),
+                preview: None,
+            })
+    }
     fn presentation_slot(&self) -> &PresentationSlot {
         self.preview_surface.presentation_slot()
     }
@@ -337,11 +365,14 @@ impl Overlay for Harness {
             if self.stall_canvas.load(Ordering::Relaxed)
                 && (context.pointing_cue.is_some()
                     || self.pointing_cue.lock().unwrap().is_some()
+                    || context.pointer_hint.is_some()
+                    || self.pointer_hint.lock().unwrap().is_some()
                     || !scene.shapes.is_empty())
             {
                 self.log("canvas");
                 futures::future::pending::<()>().await;
             }
+            *self.pointer_hint.lock().unwrap() = context.pointer_hint;
             *self.pointing_cue.lock().unwrap() = context.pointing_cue;
             self.scenes.lock().unwrap().push(scene);
             Ok(())
@@ -496,6 +527,9 @@ impl Motor for Harness {
                     point: match query {
                         Target::Point(point) => point,
                         Target::Query(_) => NormPoint { x: 0.25, y: 0.75 },
+                        Target::Node(_) => {
+                            panic!("Owner must resolve node targets before the Motor")
+                        }
                     },
                     bounds: None,
                 })

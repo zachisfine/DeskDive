@@ -4,13 +4,15 @@ pub mod support;
 use deskdive::{
     control::*,
     desktop::*,
-    models::{BrainEvent, BrainInput, ModelBundle, NoopDecider, brain::MotorMode},
+    models::{BrainEvent, BrainInput, ModelBundle, NoopDecider, Target, brain::MotorMode},
     overlay::HudPresentation,
+    session_events::{SessionEvent, SessionEventStream, SessionFact},
 };
-use futures::{future::BoxFuture, stream::BoxStream};
+use futures::{FutureExt, StreamExt, future::BoxFuture, stream::BoxStream};
 use std::sync::Arc;
 use std::sync::atomic::Ordering;
 use support::{Harness, config, envelope};
+use tokio::time::{Duration, timeout};
 use tokio_util::sync::CancellationToken;
 
 fn text(value: &str) -> ActionBlockStep {
@@ -109,6 +111,199 @@ async fn standard_executes_in_order() {
     );
 }
 
+#[tokio::test(start_paused = true)]
+async fn popup_during_block_preserves_prior_and_partial_dispatch_receipts() {
+    for between_presses in [false, true] {
+        let io = Arc::new(Harness::default());
+        let bounds = Rect {
+            x: -100,
+            y: 0,
+            width: 100,
+            height: 100,
+        };
+        let desktop = Arc::new(
+            FakeDesktop::with_monitors(vec![MonitorInfo {
+                id: "primary".into(),
+                primary: true,
+                bounds,
+                scale_factor: 1.,
+                work_area: None,
+            }])
+            .unwrap(),
+        );
+        let window = WindowInfo {
+            id: "editor".into(),
+            title: "Draft".into(),
+            app: Some("Editor".into()),
+            bounds: Some(bounds),
+            editable: None,
+        };
+        desktop.set_active_window(Some(window.clone()));
+        let mut cfg = ControlConfig {
+            action_block_enabled: true,
+            ..config()
+        };
+        cfg.session_events.enabled = true;
+        let control = start_control(
+            cfg,
+            desktop.clone(),
+            io.clone(),
+            None,
+            ModelBundle {
+                brain: io.clone(),
+                speech: io.clone(),
+                motor: io.clone(),
+                verify: io.clone(),
+                decider: Arc::new(NoopDecider),
+                capabilities: io.capabilities,
+            },
+        )
+        .await
+        .unwrap();
+        let mut events = desktop.events();
+        let steps = vec![
+            ActionBlockStep::PressKey {
+                chord: vec!["Tab".into()],
+            },
+            ActionBlockStep::Click {
+                target: Target::Point(NormPoint { x: 1., y: 0.5 }),
+                button: MouseButton::Left,
+                count: 2,
+            },
+            text("tail"),
+        ];
+        let mut task = Box::pin(submit(&control, steps));
+        let mut keys = Vec::new();
+        let mut buttons = Vec::new();
+        loop {
+            tokio::select! {
+                result = &mut task => panic!("block finished before popup: {result:?}"),
+                event = events.next() => {
+                    let event = event.unwrap().unwrap();
+                    match event.kind {
+                        InputKind::Key { key, pressed } => keys.push((key, pressed)),
+                        InputKind::Motion { .. } if !between_presses => break,
+                        InputKind::Button { pressed, .. } => {
+                            assert!(between_presses && pressed);
+                            buttons.push(pressed);
+                            break;
+                        }
+                        _ => {}
+                    }
+                }
+            }
+        }
+        assert_eq!(keys, [("Tab".into(), true), ("Tab".into(), false)]);
+        desktop.set_active_window(Some(WindowInfo {
+            id: "popup".into(),
+            ..window
+        }));
+        let result = timeout(Duration::from_secs(2), task).await.unwrap();
+        assert!(matches!(result, ResultMsg::Block(BlockOutcome::Aborted {
+            completed_steps: 1, planned_steps: 2, reason, ..
+        }) if reason == "stale_target"));
+        while let Some(Some(event)) = events.next().now_or_never() {
+            match event.unwrap().kind {
+                InputKind::Button { pressed, .. } => buttons.push(pressed),
+                InputKind::Motion { .. } => {}
+                other => panic!("unintended input after popup: {other:?}"),
+            }
+        }
+        assert_eq!(
+            buttons,
+            if between_presses {
+                vec![true, false]
+            } else {
+                vec![]
+            }
+        );
+        assert_eq!(
+            desktop.recorded(),
+            [Primitive::Key {
+                chord: vec!["Tab".into()]
+            }]
+        );
+        assert!(desktop.held_inputs().unwrap().clear());
+        assert!(io.checks.lock().unwrap().is_empty());
+
+        let reader = control.session_events().await.unwrap();
+        let settled = reader
+            .read_after(0)
+            .into_iter()
+            .filter(|event| matches!(event.fact, SessionFact::ActuationSettled { .. }))
+            .collect::<Vec<_>>();
+        let [first, second] = settled.as_slice() else {
+            panic!("{settled:?}")
+        };
+        let SessionFact::ActuationSettled {
+            step: first_step,
+            dispatch,
+            evidence,
+            reason,
+            held_inputs,
+            ..
+        } = &first.fact
+        else {
+            unreachable!()
+        };
+        assert_eq!(first_step.step_index, 0);
+        assert_eq!(*dispatch, DispatchDisposition::Dispatched);
+        assert!(evidence.dispatched_against.is_some());
+        assert_eq!(*reason, None);
+        assert_eq!(*held_inputs, (&HeldInputs::default()).into());
+        let SessionFact::ActuationSettled {
+            step: second_step,
+            dispatch,
+            evidence,
+            reason,
+            held_inputs,
+            ..
+        } = &second.fact
+        else {
+            unreachable!()
+        };
+        assert_eq!(second_step.origin, first_step.origin);
+        assert_eq!(second_step.proposal_id, first_step.proposal_id);
+        assert_eq!(second_step.step_index, 1);
+        assert_eq!(
+            *dispatch,
+            if between_presses {
+                DispatchDisposition::Partial
+            } else {
+                DispatchDisposition::NotDispatched
+            }
+        );
+        assert_eq!(evidence.dispatched_against.is_some(), between_presses);
+        assert_eq!(*reason, Some(RefusalCode::StaleTarget));
+        assert_eq!(*held_inputs, (&HeldInputs::default()).into());
+        assert_eq!(evidence.observed_after, None);
+
+        // A canonical settlement must carry held-input counts even when zero.
+        for event in &settled {
+            let mut wire = serde_json::to_value(event).unwrap();
+            assert_eq!(
+                serde_json::from_value::<SessionEvent>(wire.clone()).unwrap(),
+                *event
+            );
+            assert!(
+                wire["fact"]["actuation_settled"]
+                    .as_object_mut()
+                    .unwrap()
+                    .remove("held_inputs")
+                    .is_some()
+            );
+            assert!(serde_json::from_value::<SessionEvent>(wire).is_err());
+        }
+        control.observe(Default::default()).await.unwrap();
+        let retained = reader
+            .read_after(0)
+            .into_iter()
+            .filter(|event| matches!(event.fact, SessionFact::ActuationSettled { .. }))
+            .collect::<Vec<_>>();
+        assert_eq!(retained, settled);
+    }
+}
+
 #[tokio::test]
 async fn physical_review_only_authorizes_the_held_step() {
     for (mode, completed) in [
@@ -176,6 +371,15 @@ async fn escape_drains_the_current_step_and_reports_only_applied_input() {
 
 struct FaultDesktop(Arc<Harness>);
 impl DesktopBackend for FaultDesktop {
+    fn text_entry_evidence(&self) -> BoxFuture<'_, Result<TextEntryEvidence, DesktopError>> {
+        self.0.text_entry_evidence()
+    }
+    fn preflight<'a>(
+        &'a self,
+        target: &'a deskdive::desktop::TargetBinding,
+    ) -> BoxFuture<'a, deskdive::desktop::CheckResult> {
+        self.0.preflight(target)
+    }
     fn observe(&self, request: CaptureRequest) -> BoxFuture<'_, Result<Observation, DesktopError>> {
         self.0.observe(request)
     }

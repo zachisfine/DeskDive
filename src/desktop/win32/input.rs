@@ -1,4 +1,9 @@
-use std::{cell::Cell, collections::VecDeque};
+#[cfg(not(windows))]
+use deskdive::desktop::PhysicalF8;
+use std::{
+    cell::{Cell, RefCell},
+    collections::VecDeque,
+};
 use tokio::time::Instant;
 #[cfg(windows)]
 use windows_sys::Win32::UI::Input::KeyboardAndMouse::{VK_ESCAPE, VK_F8};
@@ -40,37 +45,44 @@ fn mouse_sample(
 #[derive(Default)]
 struct KeyEdges {
     escape: [Cell<bool>; 3],
-    f8: [Cell<bool>; 3],
+    physical_f8: RefCell<PhysicalF8>,
+    injected_f8: [Cell<bool>; 2],
 }
 
 impl KeyEdges {
     fn decode(&self, vk: u32, flags: u32, marker: usize, at: Instant) -> Option<InputEvent> {
         let source = source(flags, LLKHF_INJECTED | LLKHF_LOWER_IL_INJECTED, marker);
         let pressed = flags & LLKHF_UP == 0;
-        let index = match source {
-            InputSource::Physical => 0,
-            InputSource::Synthetic => 1,
-            InputSource::ExternalInjected => 2,
-        };
-        // Only the two gestures need names or held state. Never collect typed text.
-        let (key, held) = if vk == u32::from(VK_ESCAPE) {
-            ("Escape", Some(&self.escape[index]))
-        } else if vk == u32::from(VK_F8) {
-            ("F8", Some(&self.f8[index]))
+        // WH_KEYBOARD_LL has no repeat bit. The physical latch rejects
+        // duplicate downs, independently of injected releases.
+        let kind = if vk == u32::from(VK_F8) && source == InputSource::Physical {
+            self.physical_f8.borrow_mut().edge(source, pressed, false)?
         } else {
-            ("Key", None)
+            let index = match source {
+                InputSource::Synthetic => 0,
+                InputSource::ExternalInjected => 1,
+                InputSource::Physical => 2,
+            };
+            let (key, held) = if vk == u32::from(VK_ESCAPE) {
+                ("Escape", Some(&self.escape[index]))
+            } else if vk == u32::from(VK_F8) {
+                ("F8", Some(&self.injected_f8[index]))
+            } else {
+                ("Key", None)
+            };
+            if held.is_some_and(|down| down.replace(pressed) == pressed) {
+                return None;
+            }
+            InputKind::Key {
+                key: key.into(),
+                pressed,
+            }
         };
-        if held.is_some_and(|down| down.replace(pressed) == pressed) {
-            return None;
-        }
         Some(InputEvent {
             source,
             at,
             server_time_ms: None,
-            kind: InputKind::Key {
-                key: key.into(),
-                pressed,
-            },
+            kind,
         })
     }
 }
@@ -403,7 +415,7 @@ mod native {
     // One driver "key" may include layout-dependent modifiers. Keep the exact
     // strokes until release, even if focus or keyboard layout changes mid-chord.
     #[derive(Default)]
-    pub(crate) struct Keys(win32_plan::Keys<Stroke>);
+    pub(crate) struct Keys(PressedKeys<Stroke>);
 
     impl Keys {
         pub(crate) fn held(&self, key: &str) -> bool {
@@ -433,18 +445,18 @@ mod native {
         }
 
         pub(crate) fn set(&mut self, key: &str, pressed: bool) -> Result<(), DesktopError> {
-            let invalid = || DesktopError::InvalidInput(key.to_owned());
             if !pressed {
-                if !self.held(key) {
-                    return Err(invalid());
-                }
+                // A priority release may already have consumed every stroke
+                // while the original down was returning to DesktopCore.
                 return self.0.release(key, |stroke| stroke.send(false));
             }
             let layout = unsafe {
                 let thread = GetWindowThreadProcessId(GetForegroundWindow(), null_mut());
                 GetKeyboardLayout(thread)
             };
-            let keys = self.resolve(key, layout).ok_or_else(invalid)?;
+            let keys = self
+                .resolve(key, layout)
+                .ok_or_else(|| DesktopError::InvalidInput(key.to_owned()))?;
             let strokes = keys.into_iter().map(|vk| Stroke {
                 vk,
                 scan: unsafe { MapVirtualKeyExW(vk.into(), MAPVK_VK_TO_VSC_EX, layout) },
@@ -705,6 +717,13 @@ mod native {
     #[cfg(test)]
     mod tests {
         use super::*;
+
+        #[test]
+        fn a_late_compensating_release_never_resolves_or_replays_a_key() {
+            let mut keys = Keys::default();
+            keys.set("already released", false).unwrap();
+            assert!(!keys.held("already released"));
+        }
 
         #[test]
         fn unicode_pairs_release_each_tagged_utf16_unit() {

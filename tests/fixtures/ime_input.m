@@ -60,6 +60,10 @@ int main(void) {
         [view setMarkedText:[[NSAttributedString alloc] initWithString:@"ni"]
               selectedRange:NSMakeRange(2, 0) replacementRange:NSMakeRange(1, 2)];
         assert(view.hasMarkedText && last == DDMark);
+        // Let AppKit dispatch pending input-context work while the conversion
+        // is paused. No candidate has been accepted and Return is not pending.
+        [NSRunLoop.currentRunLoop runUntilDate:[NSDate dateWithTimeIntervalSinceNow:0.2]];
+        assert(count == 1 && view.hasMarkedText && [view->document isEqualToString:@"anib"]);
         NSRange mark = ((NSRange (*)(id, SEL))objc_msgSend)(view, @selector(markedRange));
         assert(NSEqualRanges(mark, NSMakeRange(1, 2)));
         NSRect local = NSMakeRect(42, 12, 0, 20);
@@ -72,8 +76,11 @@ int main(void) {
 
         assert(deskdive_input_focus(window, false, false));
         [view unmarkText];
+        [view insertText:@"stale" replacementRange:unspecified];
         assert(count == 1 && view.hasMarkedText);
+        assert(NSEqualRects(firstRect(view, view.selectedRange, NULL), NSZeroRect));
         assert(deskdive_input_focus(window, true, false));
+        assert(NSEqualRanges(view.markedRange, mark));
         [view insertText:@"你" replacementRange:unspecified];
         [view unmarkText];
         assert(count == 2 && last == DDInsert && !view.hasMarkedText);
@@ -86,9 +93,25 @@ int main(void) {
             modifierFlags:0 timestamp:0 windowNumber:window.windowNumber context:nil
             characters:@"\033" charactersIgnoringModifiers:@"\033" isARepeat:NO keyCode:53];
         [view keyDown:escape];
+        [view unmarkText];
         assert(count == 5 && last == DDCancel && !view.hasMarkedText);
+        assert([view->document isEqualToString:@"a你b"]);
+
+        // Permanent blur occurs *during* a second conversion. Ignore tardy
+        // callbacks from the old context even after discardMarkedText returns.
+        [view setMarkedText:@"かな" selectedRange:NSMakeRange(0, 2) replacementRange:NSMakeRange(1, 1)];
+        assert(count == 6 && last == DDMark && view.hasMarkedText);
         assert(deskdive_input_focus(window, false, true));
-        assert(!view.hasMarkedText && view.selectedRange.location == 0);
+        [view insertText:@"仮名" replacementRange:unspecified];
+        [view unmarkText];
+        [view setMarkedText:@"late" selectedRange:NSMakeRange(4, 0) replacementRange:unspecified];
+        [NSRunLoop.currentRunLoop runUntilDate:[NSDate dateWithTimeIntervalSinceNow:0.05]];
+        assert(count == 6 && !view.hasMarkedText && !view->document.length);
+        assert(NSEqualRanges(view.selectedRange, NSMakeRange(0, 0)));
+        assert(NSEqualRanges(view.markedRange, unspecified));
+        assert(deskdive_input_focus(window, true, false));
+        [view unmarkText];
+        assert(count == 6 && !view.hasMarkedText && window.firstResponder == view);
     }
     return 0;
 }

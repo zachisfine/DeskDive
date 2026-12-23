@@ -12,6 +12,16 @@ pub struct FocusCandidate {
     pub class: Option<String>,
 }
 
+impl FocusCandidate {
+    pub(super) fn excluded(&self, apps: &[String]) -> bool {
+        super::semantic::app_excluded(apps, || self.app.as_deref())
+            || self
+                .class
+                .as_deref()
+                .is_some_and(|name| super::semantic::app_excluded(apps, || Some(name)))
+    }
+}
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum FocusMatch<'a> {
     Unique(&'a FocusCandidate),

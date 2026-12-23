@@ -147,3 +147,16 @@ pub(in crate::models) fn cache(body: &mut Value, config: &crate::config::Provide
         body["cache_prompt"] = json!(enabled);
     }
 }
+
+#[tokio::test]
+async fn explicit_cache_opt_out_survives_live_frame_replacement() {
+    let body = crate::models::exchange::bounded::tests::two_frames(
+        "openai-compat",
+        &[json!({"choices":[{"finish_reason":"stop","delta":{"content":"ok"}}]})],
+    )
+    .await;
+    assert_eq!(body["id_slot"], 3);
+    assert_eq!(body["cache_prompt"], false);
+    assert_eq!(body["messages"][0]["content"], "first");
+    assert_eq!(body["messages"][2]["content"][1]["type"], "image_url");
+}

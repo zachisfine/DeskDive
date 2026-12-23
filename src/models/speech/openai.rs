@@ -8,11 +8,13 @@ use std::{
     },
 };
 
-use futures::{FutureExt, StreamExt};
+use futures::{FutureExt, StreamExt, future::BoxFuture};
 use tokio::time::{Duration, Instant, timeout_at};
 use uuid::Uuid;
 
-use super::{Ctx, Input, ModelError, Output, Pcm, ProfileConfig, Speech, SpeechEvent};
+use super::{
+    Ctx, Input, ModelError, Output, Pcm, ProfileConfig, Speech, SpeechEvent, keyword::open_epoch,
+};
 use crate::models::brain::transport::{Events, Transport, invalid_response, output};
 use crate::models::exchange::{
     bounded::{BoundedWire, Reports},
@@ -80,6 +82,7 @@ impl Transcriber {
         pcm: Pcm,
         previews: Option<&Events<SpeechEvent>>,
         controlled: bool,
+        can_upload: impl Fn() -> bool,
     ) -> Result<String, ModelError> {
         let try_stream = self.streaming.load(Ordering::Relaxed);
         let language = super::transcription_language(&self.billing);
@@ -93,18 +96,34 @@ impl Transcriber {
                     format!("multipart/form-data; boundary={boundary}"),
                 )
                 .body(multipart(&boundary, &self.model, language, &pcm, stream));
-            BoundedWire::start(
+            // Admission can wait behind another paid request. Recheck before
+            // each attempt (including retry), but keep reading an admitted
+            // response: it may contain a spoken Stop.
+            let admitted = AtomicBool::new(false);
+            let mut attempt = std::pin::pin!(BoundedWire::start(
                 ctx,
                 &self.billing,
                 self.timeout_secs,
                 Reports::Cumulative(None),
-                || request,
-            )
+                || {
+                    admitted.store(true, Ordering::Relaxed);
+                    request
+                },
+            ));
+            std::future::poll_fn(|cx| {
+                if !admitted.load(Ordering::Relaxed) && !can_upload() {
+                    return std::task::Poll::Ready(Err(ModelError::Cancelled));
+                }
+                attempt.as_mut().poll(cx).map_err(|e| e.error)
+            })
             .await
-            .map_err(|e| e.error)
         };
         let (mut records, retried_without_streaming) = match send(try_stream).await {
             Ok(records) => (records, false),
+            Err(ModelError::Http {
+                status: 400 | 422 | 501,
+                ..
+            }) if try_stream => (send(false).await?, true),
             Err(ModelError::Transport(ref msg)) if try_stream && stream_rejected(msg) => {
                 (send(false).await?, true)
             }
@@ -279,11 +298,13 @@ fn segments(
     mut pcm: Input<Pcm>,
     mut policy: Option<super::CapturePolicy>,
     local: bool,
-) -> Output<Segment> {
+) -> Output<(u64, Segment)> {
     output(ctx, move |events| async move {
         let mut gate = VoiceGate::new();
         gate.controlled = policy.is_some();
         let eot = policy.as_mut().and_then(|p| p.eot.take());
+        let forwarding = policy.as_mut().and_then(|p| p.gate.take());
+        let mut epoch = 0;
         let mut previous_tail = Vec::new();
         let mut extended = false;
         let (early, silence, minimum, check) = policy.map_or((SILENCE, SILENCE, 0, None), |cfg| {
@@ -317,6 +338,21 @@ fn segments(
                         break;
                     }
                 } else if let Some(next) = pcm.next().await {
+                    let Some(current) = open_epoch(forwarding.as_ref()) else {
+                        continue;
+                    };
+                    if current != epoch {
+                        // Never join pre-roll or an unfinished utterance across a closed gate.
+                        epoch = current;
+                        gate = VoiceGate::new();
+                        gate.controlled = true;
+                        block.clear();
+                        previous_tail.clear();
+                        extended = false;
+                        speculative = false;
+                        rolled = false;
+                        voiced = 0;
+                    }
                     tokio::task::consume_budget().await;
                     frame = next.into_iter();
                 } else {
@@ -324,6 +360,7 @@ fn segments(
                     break;
                 }
             }
+            let emit = |segment| events.emit((epoch, segment));
             let (level, padding) = block_level(&block);
             if !gate.in_speech {
                 let pending = gate.pending_samples;
@@ -340,7 +377,7 @@ fn segments(
                 voiced = pending;
                 gate.samples.extend(gate.pre_roll.drain(..));
                 if voiced >= minimum {
-                    events.emit(Segment::Start).await?;
+                    emit(Segment::Start).await?;
                 }
             }
             gate.samples.extend_from_slice(&block);
@@ -350,12 +387,12 @@ fn segments(
                 let previous = voiced;
                 voiced += block.len() - padding;
                 if previous < minimum && voiced >= minimum {
-                    events.emit(Segment::Start).await?;
+                    emit(Segment::Start).await?;
                 }
                 gate.quiet = padding;
                 extended = false;
                 if speculative {
-                    events.emit(Segment::Retract).await?;
+                    emit(Segment::Retract).await?;
                     speculative = false;
                 }
             }
@@ -365,6 +402,7 @@ fn segments(
             if pause
                 && voiced >= minimum
                 && let Some(sidecar) = &eot
+                && open_epoch(forwarding.as_ref()) == Some(epoch)
             {
                 // A low probability can extend this pause once, never shorten
                 // the configured silence or defer an utterance indefinitely.
@@ -379,12 +417,11 @@ fn segments(
                     previous_tail =
                         gate.samples[MAX_SAMPLES - crate::models::wire::turn::WINDOW..].to_vec();
                 }
-                events
-                    .emit(Segment::Upload {
-                        samples: std::mem::take(&mut gate.samples),
-                        finish: false,
-                    })
-                    .await?;
+                emit(Segment::Upload {
+                    samples: std::mem::take(&mut gate.samples),
+                    finish: false,
+                })
+                .await?;
                 rolled = true;
                 speculative = false;
             } else if eof || full || pause {
@@ -400,14 +437,13 @@ fn segments(
                     if !has_voice {
                         gate.samples.clear();
                     }
-                    events
-                        .emit(Segment::Upload {
-                            samples: std::mem::take(&mut gate.samples),
-                            finish: true,
-                        })
-                        .await?;
+                    emit(Segment::Upload {
+                        samples: std::mem::take(&mut gate.samples),
+                        finish: true,
+                    })
+                    .await?;
                 } else if speculative || rolled {
-                    events.emit(Segment::Retract).await?;
+                    emit(Segment::Retract).await?;
                 }
                 gate.samples.clear();
                 speculative = false;
@@ -422,7 +458,7 @@ fn segments(
                 && gate.samples.len() > gate.quiet
             {
                 speculative = true;
-                events.emit(Segment::Early(gate.samples.clone())).await?;
+                emit(Segment::Early(gate.samples.clone())).await?;
             }
             if eof {
                 break;
@@ -434,7 +470,7 @@ fn segments(
 
 // Keep the microphone draining even while a committed upload or a Decider
 // is pending. Bound the queue by utterance events, not by tiny PCM packets.
-fn continuous(mut segments: Output<Segment>) -> Output<Segment> {
+fn continuous(mut segments: Output<(u64, Segment)>) -> Output<(u64, Segment)> {
     let (tx, mut rx) = tokio::sync::mpsc::channel(8);
     tokio::spawn(async move {
         loop {
@@ -467,6 +503,7 @@ impl Transcriber {
         policy: Option<super::CapturePolicy>,
     ) -> Output<SpeechEvent> {
         let controlled = policy.is_some();
+        let forwarding = policy.as_ref().and_then(|p| p.gate.clone());
         let free = self.local
             && self
                 .billing
@@ -480,57 +517,28 @@ impl Transcriber {
         };
         let client = self.clone();
         output(ctx.clone(), move |events| async move {
-            let request = |samples, preview: bool| {
+            let gate = forwarding.as_ref();
+            let request = |samples, preview: bool, epoch| {
                 client
-                    .transcribe(&ctx, samples, preview.then_some(&events), controlled)
+                    .transcribe(
+                        &ctx,
+                        samples,
+                        preview.then_some(&events),
+                        controlled,
+                        move || open_epoch(gate) == Some(epoch),
+                    )
                     .boxed()
             };
             // Dropping this single speculative future cancels its HTTP request.
-            let mut active = None;
+            let mut active: Option<BoxFuture<'_, Result<String, ModelError>>> = None;
             let mut text: Option<String> = None;
             let mut prefix = String::new();
             let mut discard = false;
+            let mut epoch = 0;
             loop {
-                tokio::select! {
+                let chunk = tokio::select! {
                     biased;
-                    chunk = chunks.next() => match chunk.transpose()? {
-                        None => return Ok(()),
-                        Some(Segment::Start) => events.emit(SpeechEvent::SpeechStarted).await?,
-                        Some(Segment::Early(samples)) => {
-                            if !discard { active = Some(request(samples, prefix.is_empty())); }
-                        }
-                        Some(Segment::Retract) => {
-                            active = None;
-                            text = None;
-                            events.emit(SpeechEvent::Partial(String::new())).await?;
-                        }
-                        Some(Segment::Upload { samples, finish }) => {
-                            if let Some(done) = text.take() {
-                                append_segment(&mut prefix, &done);
-                            } else if !discard && !samples.is_empty() {
-                                let show_preview = finish && prefix.is_empty();
-                                let upload = active.take().unwrap_or_else(|| request(samples, show_preview));
-                                match upload.await {
-                                    Ok(done) => append_segment(&mut prefix, &done),
-                                    Err(ModelError::DeadlineExceeded) if controlled => {
-                                        // A missing segment invalidates the whole command.
-                                        // Keep draining the same mic through its next pause.
-                                        tracing::warn!("Speech upload timed out, dropping incomplete utterance");
-                                        prefix.clear();
-                                        discard = true;
-                                    }
-                                    Err(error) => return Err(error),
-                                }
-                            }
-                            if finish {
-                                if !discard {
-                                    events.emit(SpeechEvent::Final(std::mem::take(&mut prefix))).await?;
-                                }
-                                discard = false;
-                                events.emit(SpeechEvent::SpeechEnded).await?;
-                            }
-                        }
-                    },
+                    chunk = chunks.next() => chunk,
                     result = async { active.as_mut().unwrap().await }, if active.is_some() => {
                         active = None;
                         // Retry a failed speculative upload only at commit.
@@ -539,6 +547,69 @@ impl Transcriber {
                             append_segment(&mut hypothesis, &done);
                             events.emit(SpeechEvent::Partial(preview(&hypothesis))).await?;
                             text = Some(done);
+                        }
+                        continue;
+                    }
+                };
+                let Some((current, segment)) = chunk.transpose()? else {
+                    return Ok(());
+                };
+                // The continuous segmenter can run ahead of HTTP and the Owner.
+                if open_epoch(gate) != Some(current) {
+                    continue;
+                }
+                if current != epoch {
+                    epoch = current;
+                    active = None;
+                    text = None;
+                    prefix.clear();
+                    discard = false;
+                }
+                match segment {
+                    Segment::Start => events.emit(SpeechEvent::SpeechStarted).await?,
+                    Segment::Early(samples) => {
+                        if !discard {
+                            active = Some(request(samples, prefix.is_empty(), epoch));
+                        }
+                    }
+                    Segment::Retract => {
+                        active = None;
+                        text = None;
+                        events.emit(SpeechEvent::Partial(String::new())).await?;
+                    }
+                    Segment::Upload { samples, finish } => {
+                        if let Some(done) = text.take() {
+                            append_segment(&mut prefix, &done);
+                        } else if !discard && !samples.is_empty() {
+                            let show_preview = finish && prefix.is_empty();
+                            let upload = active
+                                .take()
+                                .unwrap_or_else(|| request(samples, show_preview, epoch));
+                            match upload.await {
+                                Ok(done) => append_segment(&mut prefix, &done),
+                                Err(ModelError::Cancelled) if open_epoch(gate) != Some(epoch) => {
+                                    continue;
+                                }
+                                Err(ModelError::DeadlineExceeded) if controlled => {
+                                    // A missing segment invalidates the whole command.
+                                    // Keep draining the same mic through its next pause.
+                                    tracing::warn!(
+                                        "Speech upload timed out, dropping incomplete utterance"
+                                    );
+                                    prefix.clear();
+                                    discard = true;
+                                }
+                                Err(error) => return Err(error),
+                            }
+                        }
+                        if finish {
+                            if !discard {
+                                events
+                                    .emit(SpeechEvent::Final(std::mem::take(&mut prefix)))
+                                    .await?;
+                            }
+                            discard = false;
+                            events.emit(SpeechEvent::SpeechEnded).await?;
                         }
                     }
                 }

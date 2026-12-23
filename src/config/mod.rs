@@ -14,15 +14,19 @@ use std::{
 };
 
 pub mod credentials;
+mod extensions;
 pub mod legacy;
 pub mod memory;
 pub mod migrate;
 pub mod persist;
+pub mod policy;
 
 pub use credentials::{CredentialsStore, EnvFileStore, SecretSource, SecretValue};
+pub use extensions::*;
 pub use memory::{
     EpochSnapshot, MemoryConfig, MemoryProfileId, MemoryRevision, MemorySnapshot, MemoryStore,
 };
+pub use policy::{ExternalPolicy, PolicySettings};
 
 pub fn default_config_dir() -> Option<PathBuf> {
     std::env::home_dir().map(|home| home.join(".config").join("deskdive"))
@@ -76,7 +80,7 @@ use local_id;
 
 local_id!(SkinId);
 
-#[derive(Clone, Debug, PartialEq, Deserialize)]
+#[derive(Clone, PartialEq, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct AppConfig {
     pub version: Option<u32>,
@@ -98,6 +102,32 @@ pub struct AppConfig {
     pub watch: WatchConfig,
     #[serde(default)]
     pub uplinks: BTreeMap<String, UplinkConfig>,
+    #[serde(default)]
+    pub privacy: PrivacySettings,
+    #[serde(default)]
+    pub policy: PolicySettings,
+    #[serde(default)]
+    pub session_events: SessionEventSettings,
+    #[serde(default)]
+    pub logging: crate::logging::LoggingSettings,
+    #[serde(default)]
+    pub companion: CompanionSettings,
+    #[serde(default)]
+    pub surface: SurfaceSettings,
+    #[serde(default)]
+    pub frame_tap: FrameTapSettings,
+    #[serde(default)]
+    pub voice_output: VoiceOutputSettings,
+}
+
+impl std::fmt::Debug for AppConfig {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("AppConfig")
+            .field("version", &self.version)
+            .field("providers", &self.providers.len())
+            .field("uplinks", &self.uplinks.len())
+            .finish_non_exhaustive()
+    }
 }
 
 impl Default for AppConfig {
@@ -113,6 +143,14 @@ impl Default for AppConfig {
             screenshots: ScreenshotSettings::default(),
             watch: WatchConfig::default(),
             uplinks: BTreeMap::new(),
+            privacy: PrivacySettings::default(),
+            policy: PolicySettings::default(),
+            session_events: SessionEventSettings::default(),
+            logging: Default::default(),
+            companion: CompanionSettings::default(),
+            surface: SurfaceSettings::default(),
+            frame_tap: FrameTapSettings::default(),
+            voice_output: VoiceOutputSettings::default(),
         }
     }
 }
@@ -257,7 +295,7 @@ impl<'de> Deserialize<'de> for PublicHttpHeaders {
     }
 }
 
-#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct ProviderConfig {
     pub kind: String,
@@ -273,6 +311,14 @@ pub struct ProviderConfig {
     pub model: Option<String>,
     pub api_key_env: Option<String>,
     pub credential_name: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub supports_store_false: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tools: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub strict_confirmed_playback: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub lifecycle: Option<crate::models::LifecycleCapabilities>,
     pub thinking: Option<bool>,
     pub reasoning_effort: Option<String>,
     pub vision_max_edge: Option<u32>,
@@ -280,6 +326,15 @@ pub struct ProviderConfig {
     pub cache: Option<ProviderCacheConfig>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub timeout_secs: Option<u64>,
+}
+
+impl std::fmt::Debug for ProviderConfig {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("ProviderConfig")
+            .field("has_endpoint", &self.endpoint.is_some())
+            .field("has_model", &self.model.is_some())
+            .finish_non_exhaustive()
+    }
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -332,6 +387,8 @@ impl Default for RoleRoutes {
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(default, deny_unknown_fields)]
 pub struct ControlSettings {
+    #[serde(skip_serializing_if = "default_hold_limit")]
+    pub max_hold_ms: u16,
     pub interrupt_on_external_input: bool,
     pub unknown_text_focus: UnknownTextFocus,
     pub conversational_pointing: bool,
@@ -355,9 +412,17 @@ pub struct ControlSettings {
     pub speech_eot: Option<SpeechEotConfig>,
 }
 
+pub const DEFAULT_MAX_HOLD_MS: u16 = 250;
+pub const HARD_MAX_HOLD_MS: u16 = 1_000;
+
+fn default_hold_limit(limit: &u16) -> bool {
+    *limit == DEFAULT_MAX_HOLD_MS
+}
+
 impl Default for ControlSettings {
     fn default() -> Self {
         Self {
+            max_hold_ms: DEFAULT_MAX_HOLD_MS,
             interrupt_on_external_input: false,
             unknown_text_focus: UnknownTextFocus::Block,
             conversational_pointing: false,
@@ -442,6 +507,8 @@ pub enum HudStyle {
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 #[serde(default, deny_unknown_fields)]
 pub struct UiSettings {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub hud_monitor: Option<String>,
     pub share_annotations: bool,
     pub locale: Option<String>,
     pub hud_scale: Option<f32>,
@@ -487,7 +554,7 @@ pub enum UplinkKind {
     CodexAppServer,
 }
 
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct UplinkConfig {
     #[serde(default)]
@@ -498,8 +565,31 @@ pub struct UplinkConfig {
     pub argv: Vec<String>,
 }
 
+impl std::fmt::Debug for UplinkConfig {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("UplinkConfig")
+            .field("enabled", &self.enabled)
+            .field("kind", &self.kind)
+            .field("args", &self.argv.len())
+            .finish_non_exhaustive()
+    }
+}
+
 fn invalid(message: &str) -> ModelError {
     ModelError::Config(message.into())
+}
+
+fn speech_endpoint(endpoint: &str, error: &str) -> Result<url::Url, ModelError> {
+    let url = url::Url::parse(endpoint).map_err(|_| invalid(error))?;
+    if !matches!(url.scheme(), "http" | "https")
+        || !url.username().is_empty()
+        || url.password().is_some()
+        || url.query().is_some()
+        || url.fragment().is_some()
+    {
+        return Err(invalid(error));
+    }
+    Ok(url)
 }
 
 // Parser diagnostics can include the entire source line, including credentials.
@@ -515,6 +605,32 @@ fn parse_error(source: &str, category: &str, span: Option<std::ops::Range<usize>
     ModelError::Config(format!("{category} near line {line}"))
 }
 
+pub(crate) const SECRET_PREFIXES: &[&str] = &[
+    "sk-",
+    "pk-",
+    "rk-",
+    "sk_live_",
+    "sk_test_",
+    "pk_live_",
+    "pk_test_",
+    "rk_live_",
+    "rk_test_",
+    "ghp_",
+    "gho_",
+    "ghu_",
+    "ghs_",
+    "ghr_",
+    "github_pat_",
+    "xoxb-",
+    "xoxp-",
+    "xoxa-",
+    "xoxr-",
+    "xoxs-",
+    "glpat-",
+    "aiza",
+    "eyj",
+];
+
 pub(crate) fn looks_secret(value: &str) -> bool {
     value
         .split(|c: char| {
@@ -522,6 +638,7 @@ pub(crate) fn looks_secret(value: &str) -> bool {
                 || matches!(
                     c,
                     '/' | '='
+                        | '.'
                         | ':'
                         | '#'
                         | '?'
@@ -540,21 +657,47 @@ pub(crate) fn looks_secret(value: &str) -> bool {
                 )
         })
         .any(|part| {
-            let part = part.to_ascii_lowercase();
-            part == "bearer"
-                || [
-                    "sk-",
-                    "sk_live_",
-                    "sk_test_",
-                    "ghp_",
-                    "github_pat_",
-                    "xoxb-",
-                    "aiza",
-                    "eyj",
-                ]
-                .iter()
-                .any(|prefix| part.starts_with(prefix))
+            let lower = part.to_ascii_lowercase();
+            lower == "bearer"
+                || SECRET_PREFIXES
+                    .iter()
+                    .any(|prefix| lower.starts_with(prefix))
+                || part.starts_with("hf_")
+                || (part.starts_with("AKIA")
+                    && part.len() >= 16
+                    && part.bytes().all(|b| b.is_ascii_alphanumeric()))
         })
+}
+
+#[test]
+fn credential_prefixes_preserve_environment_references() {
+    for name in [
+        "HF_TOKEN",
+        "OPENAI_API_KEY",
+        "AKIA_FOO",
+        "AKIA_LONG_ENV_NAME",
+    ] {
+        assert!(reference(name, true).is_ok(), "{name}");
+    }
+    assert!(reference("my.work", false).is_ok());
+    for label in [
+        "invalid_request",
+        "provider.invalid_request",
+        "rate_limit_exceeded",
+        "AKIAshort",
+    ] {
+        assert!(!looks_secret(label));
+    }
+    for prefix in SECRET_PREFIXES {
+        assert!(
+            looks_secret(&format!("code={}fixture", prefix.to_ascii_uppercase())),
+            "{prefix}"
+        );
+    }
+    assert!(looks_secret("hf_abcdefghijklmnopqrstuvwxyz123456"));
+    assert!(looks_secret("AKIAIOSFODNN7EXAMPLE"));
+    assert!(looks_secret("upstream.gho_fixture"));
+    assert!(looks_secret("AKIAIOSFODNN7EXAMPLE.expired"));
 }
 
 fn reference(name: &str, env: bool) -> Result<(), ModelError> {
@@ -699,6 +842,10 @@ impl ProviderConfig {
             },
             api_key_env: self.api_key_env.clone(),
             thinking: self.thinking,
+            supports_store_false: self.supports_store_false,
+            tools: self.tools,
+            strict_confirmed_playback: self.strict_confirmed_playback,
+            lifecycle: self.lifecycle,
             reasoning_effort: self.reasoning_effort.clone(),
             timeout_secs: self.timeout_secs,
             vision_max_edge: self.vision_max_edge,
@@ -826,6 +973,14 @@ pub(crate) fn is_v1(doc: &toml_edit::DocumentMut) -> bool {
             "screenshots",
             "watch",
             "uplinks",
+            "privacy",
+            "policy",
+            "session_events",
+            "logging",
+            "companion",
+            "surface",
+            "frame_tap",
+            "voice_output",
         ]
         .iter()
         .any(|key| doc.contains_key(key))
@@ -857,8 +1012,65 @@ impl AppConfig {
     }
 
     pub fn validate(&self) -> Result<(), ModelError> {
+        self.logging
+            .validate()
+            .map_err(|e| invalid(&e.to_string()))?;
         if self.version.is_some_and(|v| v != 1) {
             return Err(invalid("Unsupported configuration version"));
+        }
+        if !(1..=HARD_MAX_HOLD_MS).contains(&self.control.max_hold_ms) {
+            return Err(invalid("control.max_hold_ms must be between 1 and 1000"));
+        }
+        if !(1..=crate::surface::frame::MAX_FPS).contains(&self.frame_tap.max_fps) {
+            return Err(invalid("frame_tap.max_fps must be between 1 and 30"));
+        }
+        if self.surface.source == SurfaceSource::External && self.surface.external.is_none() {
+            return Err(invalid(
+                "External surface requires surface.external.program",
+            ));
+        }
+        for (program, args) in self
+            .policy
+            .external
+            .iter()
+            .map(|p| (&p.program, &p.args))
+            .chain(self.surface.external.iter().map(|s| (&s.program, &s.args)))
+        {
+            if program.trim().is_empty()
+                || std::iter::once(program)
+                    .chain(args)
+                    .any(|s| s.contains(['\0', '\r', '\n']) || looks_secret(s))
+            {
+                return Err(invalid("Invalid helper program or arguments"));
+            }
+        }
+        if self
+            .privacy
+            .excluded_apps
+            .iter()
+            .chain(&self.policy.allowed_apps)
+            .chain(&self.policy.allowed_url_hosts)
+            .chain(&self.ui.hud_monitor)
+            .any(|s| s.trim().is_empty() || s.contains('\0') || looks_secret(s))
+        {
+            return Err(invalid(
+                "Invalid application, URL host or HUD monitor identifier",
+            ));
+        }
+        if let Some(endpoint) = &self.voice_output.endpoint {
+            speech_endpoint(endpoint, "Invalid voice output endpoint")?;
+        } else if self.voice_output.enabled {
+            return Err(invalid("Voice output requires an endpoint"));
+        }
+        if self.voice_output.sample_rate == Some(0)
+            || self
+                .voice_output
+                .model
+                .iter()
+                .chain(&self.voice_output.voice)
+                .any(|s| s.trim().is_empty() || looks_secret(s))
+        {
+            return Err(invalid("Invalid voice output settings"));
         }
         if self
             .screenshots
@@ -917,16 +1129,7 @@ impl AppConfig {
                 return Err(invalid("Invalid speech EOT settings"));
             }
             if let Some(endpoint) = eot.endpoint.as_deref() {
-                let url = url::Url::parse(endpoint)
-                    .map_err(|_| invalid("Invalid speech EOT endpoint"))?;
-                if !matches!(url.scheme(), "http" | "https")
-                    || !url.username().is_empty()
-                    || url.password().is_some()
-                    || url.query().is_some()
-                    || url.fragment().is_some()
-                {
-                    return Err(invalid("Invalid speech EOT endpoint"));
-                }
+                let url = speech_endpoint(endpoint, "Invalid speech EOT endpoint")?;
                 // Match the controlled recognizer's loopback-only wake policy.
                 let loopback = match url.host() {
                     Some(url::Host::Ipv4(ip)) => ip.is_loopback(),
@@ -1057,17 +1260,23 @@ impl Serialize for AppConfig {
     fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
         use serde::{ser::Error, ser::SerializeStruct};
         self.validate().map_err(S::Error::custom)?;
-        let mut state = serializer.serialize_struct("AppConfig", 10)?;
-        state.serialize_field("version", &self.version)?;
-        state.serialize_field("providers", &self.providers)?;
-        state.serialize_field("routing", &self.routing)?;
-        state.serialize_field("control", &self.control)?;
-        state.serialize_field("ui", &self.ui)?;
-        state.serialize_field("memory", &self.memory)?;
-        state.serialize_field("recording", &self.recording)?;
-        state.serialize_field("screenshots", &self.screenshots)?;
-        state.serialize_field("watch", &self.watch)?;
-        state.serialize_field("uplinks", &self.uplinks)?;
-        state.end()
+        // Omit inactive extensions so legacy files retain their original v1 shape.
+        macro_rules! fields {
+            ($($required:ident),+ ; $($optional:ident),+) => {{
+                $(let $optional = self.$optional != Default::default();)+
+                let total = [$(stringify!($required)),+].len()
+                    + [$($optional),+].into_iter().filter(|&present| present).count();
+                let mut state = serializer.serialize_struct("AppConfig", total)?;
+                $(state.serialize_field(stringify!($required), &self.$required)?;)+
+                $(if $optional {
+                    state.serialize_field(stringify!($optional), &self.$optional)?;
+                })+
+                state.end()
+            }};
+        }
+        fields!(
+            version, providers, routing, control, ui, memory, recording, screenshots, watch, uplinks;
+            privacy, policy, session_events, logging, companion, surface, frame_tap, voice_output
+        )
     }
 }

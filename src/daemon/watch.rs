@@ -46,6 +46,7 @@ pub struct WatchStatus {
 
 pub struct Watcher {
     config: WatchConfig,
+    coverage: bool,
     desktop: Arc<dyn DesktopBackend>,
     overlay: Arc<dyn Overlay>,
     request: CaptureRequest,
@@ -106,6 +107,9 @@ impl Watcher {
         };
         Self {
             config,
+            coverage: desktop
+                .configure_exclusions(&app.privacy.excluded_apps)
+                .is_ok(),
             desktop,
             overlay,
             request,
@@ -127,7 +131,7 @@ impl Watcher {
 
     /// Take one private sample without advancing the foreground frame sequence.
     pub async fn capture(&self, cancel: &CancellationToken) -> Option<Observation> {
-        if cancel.is_cancelled() {
+        if !self.coverage || cancel.is_cancelled() {
             return None;
         }
         let sample = async {

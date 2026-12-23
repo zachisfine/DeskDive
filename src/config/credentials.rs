@@ -1,11 +1,12 @@
 use super::{ProviderConfig, invalid, reference};
-use crate::models::ModelError;
+use crate::{models::ModelError, private_fs};
 use std::{
     fmt,
-    fs::{self, File, OpenOptions},
+    fs::{self, File},
     io::{self, Read, Write},
     path::{Path, PathBuf},
 };
+use zeroize::{Zeroize, Zeroizing};
 
 pub struct SecretValue(String);
 
@@ -16,6 +17,14 @@ impl SecretValue {
 
     pub fn expose(&self) -> &str {
         &self.0
+    }
+}
+
+impl Drop for SecretValue {
+    fn drop(&mut self) {
+        self.0.zeroize();
+        #[cfg(test)]
+        assert!(self.0.is_empty());
     }
 }
 
@@ -65,39 +74,6 @@ pub(super) fn io_error(e: io::Error) -> ModelError {
     ))
 }
 
-#[cfg(windows)]
-fn owner_acl(path: &Path, create: bool) -> io::Result<()> {
-    let script = r#"
-    $ErrorActionPreference = 'Stop'
-    $sid = [Security.Principal.WindowsIdentity]::GetCurrent().User
-    $acl = Get-Acl -LiteralPath $env:DESKDIVE_ACL_PATH
-    if ($env:DESKDIVE_ACL_CREATE -eq 'true') {
-        $acl.SetAccessRuleProtection($true,$false)
-        $acl.SetOwner($sid)
-        $acl.SetAccessRule([Security.AccessControl.FileSystemAccessRule]::new($sid,'FullControl','Allow'))
-        Set-Acl -LiteralPath $env:DESKDIVE_ACL_PATH -AclObject $acl
-        $acl = Get-Acl -LiteralPath $env:DESKDIVE_ACL_PATH
-    }
-    if (!$acl.AreAccessRulesProtected -or $acl.GetOwner([Security.Principal.SecurityIdentifier]) -ne $sid) {exit 1}
-    foreach ($rule in $acl.GetAccessRules($true,$true,[Security.Principal.SecurityIdentifier])) {
-        if ($rule.IdentityReference -ne $sid) {exit 1}
-    }
-    "#;
-    // Windows PowerShell 5.1 must not inherit a PowerShell 7 PSModulePath, or it
-    // autoloads the 7.x Microsoft.PowerShell.Security module and Get-Acl fails.
-    let status = std::process::Command::new("powershell.exe")
-        .env_remove("PSModulePath")
-        .args(["-NoProfile", "-NonInteractive", "-Command", script])
-        .env("DESKDIVE_ACL_PATH", path)
-        .env("DESKDIVE_ACL_CREATE", create.to_string())
-        .status()?;
-    if status.success() {
-        Ok(())
-    } else {
-        Err(io::ErrorKind::PermissionDenied.into())
-    }
-}
-
 pub(super) fn sibling(path: &Path, suffix: impl AsRef<std::ffi::OsStr>) -> PathBuf {
     let mut name = path.as_os_str().to_owned();
     name.push(".");
@@ -106,30 +82,35 @@ pub(super) fn sibling(path: &Path, suffix: impl AsRef<std::ffi::OsStr>) -> PathB
 }
 
 pub(super) fn lock(path: &Path) -> io::Result<File> {
-    let lock = OpenOptions::new()
-        .create(true)
-        .truncate(false)
-        .read(true)
-        .write(true)
-        .open(sibling(path, "lock"))?;
+    let path = sibling(path, "lock");
+    let lock = match private_fs::reject_link(&path)? {
+        None => private_fs::append_private(&path)?,
+        Some(meta) if !meta.is_file() => return Err(io::ErrorKind::InvalidData.into()),
+        Some(_) => {
+            // Older lock files have inherited permissions. Never read or write their contents.
+            let mut options = File::options();
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::OpenOptionsExt;
+                options.custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK);
+            }
+            #[cfg(windows)]
+            {
+                use std::os::windows::fs::OpenOptionsExt;
+                options.custom_flags(
+                    windows_sys::Win32::Storage::FileSystem::FILE_FLAG_OPEN_REPARSE_POINT,
+                );
+            }
+            options.read(true).write(true).open(&path)?
+        }
+    };
     lock.lock()?;
     Ok(lock)
 }
 
 pub(super) fn write_new(path: &Path, bytes: &[u8]) -> io::Result<()> {
-    let mut options = OpenOptions::new();
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::OpenOptionsExt;
-        options.mode(0o600);
-    }
-    let mut file = options.write(true).create_new(true).open(path)?;
-    let result = (|| {
-        #[cfg(windows)]
-        owner_acl(path, true)?;
-        file.write_all(bytes)?;
-        file.sync_all()
-    })();
+    let mut file = private_fs::create_private(path)?;
+    let result = file.write_all(bytes).and_then(|()| file.sync_all());
     drop(file);
     if result.is_err() {
         let _ = fs::remove_file(path);
@@ -138,6 +119,7 @@ pub(super) fn write_new(path: &Path, bytes: &[u8]) -> io::Result<()> {
 }
 
 pub(super) fn replace(path: &Path, bytes: &[u8]) -> io::Result<()> {
+    private_fs::reject_link(path)?;
     let temp = sibling(path, format!("{}.tmp", uuid::Uuid::new_v4()));
     write_new(&temp, bytes)?;
     fs::rename(&temp, path).inspect_err(|_| {
@@ -160,29 +142,19 @@ fn entry(line: &str) -> Option<(&str, &str)> {
 }
 
 impl EnvFileStore {
-    fn read(&self) -> io::Result<String> {
-        let mut file = match File::open(&self.path) {
-            Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(String::new()),
+    fn directory(&self) -> Option<&Path> {
+        self.path.parent().filter(|dir| dir.file_name().is_some())
+    }
+
+    fn read(&self) -> io::Result<Zeroizing<String>> {
+        if let Some(dir) = self.directory() {
+            private_fs::reject_link(dir)?;
+        }
+        let mut source = Zeroizing::new(String::new());
+        let mut file = match private_fs::open_private(&self.path) {
+            Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(source),
             result => result?,
         };
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::{MetadataExt, PermissionsExt};
-            let meta = file.metadata()?;
-            let uid = std::process::Command::new("/usr/bin/id")
-                .arg("-u")
-                .output()?;
-            if !uid.status.success()
-                || String::from_utf8_lossy(&uid.stdout).trim() != meta.uid().to_string()
-                || !meta.is_file()
-                || meta.permissions().mode() & 0o777 != 0o600
-            {
-                return Err(io::ErrorKind::PermissionDenied.into());
-            }
-        }
-        #[cfg(windows)]
-        owner_acl(&self.path, false)?;
-        let mut source = String::new();
         file.read_to_string(&mut source)?;
         Ok(source)
     }
@@ -217,12 +189,13 @@ impl EnvFileStore {
         {
             return Err(invalid("Expected a nonempty single-line credential"));
         }
-        if let Some(parent) = self.path.parent() {
-            fs::create_dir_all(parent).map_err(io_error)?;
+        if let Some(dir) = self.directory() {
+            private_fs::create_private_dir(dir).map_err(io_error)?;
         }
         let _guard = lock(&self.path).map_err(io_error)?;
         let source = self.read().map_err(io_error)?;
-        let mut updated = String::new();
+        let extra = value.map_or(0, |v| name.len() + v.expose().len() + "\n=''\n".len());
+        let mut updated = Zeroizing::new(String::with_capacity(source.len() + extra));
         for line in source.split_inclusive('\n') {
             if entry(line).is_none_or(|(key, _)| key != name) {
                 updated.push_str(line);
@@ -232,7 +205,10 @@ impl EnvFileStore {
             if !updated.is_empty() && !updated.ends_with('\n') {
                 updated.push('\n');
             }
-            updated.push_str(&format!("{name}='{}'\n", value.expose()));
+            updated.push_str(name);
+            updated.push_str("='");
+            updated.push_str(value.expose());
+            updated.push_str("'\n");
         }
         if source != updated {
             replace(&self.path, updated.as_bytes()).map_err(io_error)?;
@@ -286,5 +262,30 @@ impl CredentialsStore for EnvFileStore {
     }
     fn remove(&self, name: &str) -> Result<(), ModelError> {
         self.update(name, None)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn secret_redacts_and_clears_before_deallocation() {
+        let secret = SecretValue::new("private value");
+        assert_eq!(format!("{secret:?}"), "[REDACTED]");
+        assert_eq!(format!("{secret}"), "[REDACTED]");
+        assert!(!secret.expose().is_empty());
+        drop(secret);
+    }
+
+    #[test]
+    fn credentials_rewrite_preserves_unrelated_lines() {
+        let root = tempfile::tempdir().unwrap();
+        let store = EnvFileStore::new(root.path().join("env"));
+        write_new(&store.path, b"# first\nexport one='old'\ntwo=keep").unwrap();
+        store.store("one", &SecretValue::new("new")).unwrap();
+        let source: Zeroizing<String> = store.read().unwrap();
+        assert_eq!(source.as_str(), "# first\ntwo=keep\none='new'\n");
+        assert_eq!(store.lookup("one").unwrap().unwrap().expose(), "new");
     }
 }

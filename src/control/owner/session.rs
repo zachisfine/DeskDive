@@ -4,37 +4,77 @@ use crate::telemetry::history::{
     HistoryAction, HistoryDescriptor, HistoryPoint, HistoryStep, HistoryVersion,
 };
 
+/// Pre-commit deliberation carries no executable Turn identity.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ProvisionalOrigin {
+    pub session_id: String,
+    pub epoch: ExecutionEpoch,
+    pub generation_id: u64,
+}
+
 pub(super) struct Turn {
     pub(super) still_requested: bool,
+    pub(super) origin: ProposalOrigin,
+    pub(super) answer: String,
+    pub(super) deadline: Instant,
     started: Instant,
     generation_id: u64,
     steps: Vec<HistoryStep>,
 }
 
+pub(super) enum ErrorReport<'a> {
+    Notice(String),
+    Failed(&'a ProposalOrigin, FailureDetail),
+}
+
+impl<T: std::fmt::Display> From<T> for ErrorReport<'_> {
+    fn from(error: T) -> Self {
+        Self::Notice(error.to_string())
+    }
+}
+
 impl Owner {
+    pub(super) fn provisional_origin(&self) -> ProvisionalOrigin {
+        ProvisionalOrigin {
+            session_id: self.status.session_id.clone(),
+            epoch: self.authority.epoch(),
+            generation_id: self.status.generation_id,
+        }
+    }
+
     pub(super) fn proposal_origin(&self) -> ProposalOrigin {
         ProposalOrigin {
             session_id: self.status.session_id.clone(),
             epoch: self.authority.epoch(),
             generation_id: self.status.generation_id,
-            turn_id: self.turn_id + u64::from(self.turn.is_none()),
+            turn_id: self.turn.as_ref().map_or(0, |turn| turn.origin.turn_id),
         }
     }
 
     pub(super) fn permits(&self, origin: &ProposalOrigin) -> bool {
         self.authority.permits(origin)
+            && self.authority.bound_to(self.binding.reference)
+            && self.turn.as_ref().is_some_and(|t| t.origin == *origin)
             && origin.session_id == self.status.session_id
             && origin.generation_id == self.status.generation_id
     }
 
     pub(super) fn intervention_available(&self) -> bool {
         let caps = self.desktop.capabilities();
-        caps.physical_input_monitoring && caps.intervention.is_some()
+        (caps.physical_input_monitoring && caps.intervention.is_some())
+            || self.desktop.external_intervention()
     }
 
     pub(super) fn require_monitor(&self) -> Result<(), ControlError> {
         let acting = self.config.execution_mode <= ExecutionMode::StepConfirm
             && self.desktop.capabilities().input_injection;
+        if self
+            .desktop
+            .external()
+            .is_some_and(|(surface, _)| surface.revoked())
+        {
+            return Err(DesktopError::Preflight(RefusalCode::SurfaceRevoked).into());
+        }
         if self.monitor != MonitorState::Healthy || (acting && !self.intervention_available()) {
             return Err(
                 DesktopError::Unavailable("Physical input monitor unavailable".into()).into(),
@@ -45,7 +85,7 @@ impl Owner {
 
     pub(super) fn target_capture(&self, reply: &Destination) -> CaptureRequest {
         let mut request = self.config.capture.clone();
-        if reply.caller.is_some()
+        if reply.local()
             && let Some(frame) = &self.client_observation
             && !frame.monitors.is_empty()
         {
@@ -102,6 +142,7 @@ impl Owner {
             _ => Ready,
         };
         let takeover = self.takeover_until;
+        self.status.error_pause = false;
         let drained = self.interrupt(next_state).await;
         self.takeover_until = takeover;
         drained?;
@@ -113,8 +154,31 @@ impl Owner {
             .brain
             .retire_session(&self.status.session_id)
             .await;
+        self.revoke_connections(false);
         self.status.session_id = Uuid::new_v4().to_string();
+        self.session_tag = crate::logging::session_tag();
+        self.protected_input = false;
+        self.context.reset();
+        self.replacement_summary = None;
+        self.remote = external::Remote::new(
+            &self.status.session_id,
+            self.index.instance_id,
+            &self.config,
+            self.desktop.as_ref(),
+            self.overlay.as_ref(),
+        );
+        self.pause = None;
+        self.authority.bind(self.binding.reference);
+        self.index.session_id.clone_from(&self.status.session_id);
+        self.index.slots.fill(None);
+        self.index.next = 0;
+        self.stream = LocalSessionEvents::new(
+            &self.config.session_events,
+            self.index.instance_id,
+            self.status.session_id.clone(),
+        );
         self.status.pause_cause = None;
+        self.status.error_pause = false;
         self.client_observation = None;
         self.capture_request = self.config.capture.clone();
         if next_state == Ready {
@@ -131,6 +195,17 @@ impl Owner {
         if matches!(self.status.state, Terminated | Paused) {
             return Err(ControlError::Blocked(self.status.state));
         }
+        // Editing revokes authority and cancels the turn. Only its recipient survives.
+        if self.status.state != Editing {
+            self.remote.edit_destination = self
+                .remote
+                .registry
+                .turn()
+                .filter(|turn| turn.active())
+                .map_or(crate::host::CommandDestination::LocalBrain, |turn| {
+                    crate::host::CommandDestination::External(turn.client)
+                });
+        }
         self.interrupt(Editing).await
     }
 
@@ -140,10 +215,18 @@ impl Owner {
             return Err(ControlError::Blocked(Reviewing));
         }
         if matches!(self.status.state, Terminated | Paused | Editing) {
+            self.motion.clear();
             self.authority.reactivate();
+            if let Some(pause_id) = self.pause.take() {
+                self.emit(SessionFact::SessionResumed {
+                    pause_id,
+                    resume_observation: None,
+                });
+            }
             self.progress = gate::ProgressGuard::default();
             self.status.state = Ready;
             self.status.pause_cause = None;
+            self.status.error_pause = false;
             self.listen();
             self.present().await?;
         }
@@ -156,6 +239,7 @@ impl Owner {
     ) -> Result<(), ControlError> {
         let stricter = mode.is_stricter_than(self.config.execution_mode);
         self.config.execution_mode = mode;
+        self.refresh_capabilities();
         if stricter && matches!(self.status.state, Running | Reviewing) {
             self.interrupt(Paused).await
         } else {
@@ -193,6 +277,8 @@ impl Owner {
     }
 
     pub(super) fn cancel_work(&mut self) {
+        self.release_hold();
+        self.motion.clear();
         self.retire_pointing();
         if matches!(
             self.still_notice,
@@ -216,6 +302,7 @@ impl Owner {
         self.hud_command = None;
         self.instant_turn = false;
         self.takeover_until = None;
+        self.remote.semantic = None;
         self.status.generation_id += 1;
     }
 
@@ -225,18 +312,52 @@ impl Owner {
         self.speech = None;
     }
 
-    pub(super) fn report_error(&self, error: impl std::fmt::Display) {
-        let _ = self.events.send(SessionEvent::Error(error.to_string()));
+    // Keep the first step or cleanup error unless a terminal failure supersedes it.
+    pub(super) fn record_failure(&mut self, detail: FailureDetail) {
+        self.record_outcome(CommandOutcome::Failed);
+        self.report.failure.get_or_insert(detail);
+    }
+
+    pub(super) fn report_error<'a>(&self, error: impl Into<ErrorReport<'a>>) {
+        match error.into() {
+            ErrorReport::Notice(message) => {
+                let _ = self.events.send(SessionEvent::Error(message));
+            }
+            ErrorReport::Failed(_, _) if self.protected_input => {}
+            ErrorReport::Failed(origin, detail) => {
+                tracing::error!(target: "deskdive::control",
+                stage = ?detail.stage, kind = ?detail.kind,
+                http_status = detail.http_status, rpc_code = detail.rpc_code, os_error = detail.os_error,
+                session_tag = self.session_tag.as_str(), epoch = origin.epoch.0,
+                generation = origin.generation_id, turn = (origin.turn_id != 0).then_some(origin.turn_id),
+                pause = self.pause.map(|id| id.0), "command_failed");
+            }
+        }
+    }
+
+    pub(super) async fn pause_failure(
+        &mut self,
+        error: impl std::fmt::Display,
+        detail: FailureDetail,
+    ) {
+        self.status.error_pause = self.status.pause_cause.is_none();
+        self.record_outcome(CommandOutcome::Failed);
+        self.report.failure = Some(detail);
+        let _ = self.interrupt(Paused).await;
+        self.report_error(error);
     }
 
     pub(super) async fn pause_with_error(&mut self, error: impl std::fmt::Display) {
-        self.report_error(error);
-        self.record_outcome(CommandOutcome::Failed);
-        let _ = self.interrupt(Paused).await;
+        self.pause_failure(
+            error,
+            FailureDetail::new(FailureStage::Control, FailureKind::Failed),
+        )
+        .await;
     }
 
     pub(super) async fn pause_for(&mut self, cause: PauseCause) -> Result<(), ControlError> {
         self.status.pause_cause = Some(cause);
+        self.status.error_pause = false;
         self.interrupt(Paused).await
     }
 
@@ -250,9 +371,30 @@ impl Owner {
     }
 
     pub(super) fn status_snapshot(&mut self) -> ControlStatus {
+        self.status.supervision = Some(self.supervision());
         self.status.execution_epoch = self.authority.epoch();
         self.status.grant_owner = self.authority.owner(Instant::now().into());
-        self.status.clone()
+        let mut status = self.status.clone();
+        status.state = self.presented_state();
+        if status.state != Reviewing {
+            status.review_id = None;
+        }
+        status
+    }
+
+    // Preparing a target may still be waiting on native hit testing. Publish
+    // Reviewing and its ID together once the trusted card is ready.
+    pub(super) fn presented_state(&self) -> SessionState {
+        if self.status.state == Reviewing
+            && self
+                .pending
+                .as_ref()
+                .is_some_and(|review| review.pin.is_none())
+        {
+            Running
+        } else {
+            self.status.state
+        }
     }
 
     // The destination state alone cannot distinguish an explicit model
@@ -262,17 +404,57 @@ impl Owner {
         state: SessionState,
         cause: ControlError,
     ) -> Result<(), ControlError> {
+        let redirect = state == Running && self.turn.is_some();
+        let progress = redirect.then(|| std::mem::take(&mut self.progress));
+        self.redirect_deadline = self.turn.as_ref().filter(|_| redirect).map(|t| t.deadline);
         if matches!(state, Paused | Terminated | Editing) {
-            self.authority.revoke();
+            let keep = match self.remote.edit_destination {
+                crate::host::CommandDestination::External(id) if state == Editing => Some(id),
+                _ => None,
+            };
+            self.revoke_except(false, keep);
+            self.close_voice_gate();
+            let epoch = self.authority.revoke();
+            if state == Paused {
+                self.next_pause += 1;
+                let pause_id = PauseId(self.next_pause);
+                self.pause = Some(pause_id);
+                let origin = self
+                    .intervention
+                    .take()
+                    .unwrap_or(match self.status.pause_cause {
+                        Some(PauseCause::PhysicalTakeover) => InterventionOrigin::PhysicalTakeover,
+                        Some(PauseCause::ExternalInput) => InterventionOrigin::ExternalInjected,
+                        Some(PauseCause::MonitorLost) => InterventionOrigin::MonitorLost,
+                        _ => InterventionOrigin::Operator,
+                    });
+                self.interrupted(InterventionKind::Paused { pause_id, origin });
+            } else {
+                self.pause = None;
+            }
+            self.emit(SessionFact::AuthorityRevoked { epoch });
             self.voice_grant = None;
+        }
+        if redirect {
+            self.interrupted(InterventionKind::Superseded {
+                reason: SupersessionReason::CommittedRedirect,
+                retired_origin: self.proposal_origin(),
+            });
         }
         let leaving_running = self.status.state == Running && state == Listening;
         self.overlay.invalidate_feedback(self.status.generation_id);
         self.retire_generation();
+        if let Some(summary) = self.replacement_summary.take() {
+            self.context.finish_flush(&summary);
+        }
+        if let Some(progress) = progress {
+            self.progress = progress;
+        }
         self.status.scene_revision += 1;
         self.status.state = state;
         if state != Paused {
             self.status.pause_cause = None;
+            self.status.error_pause = false;
         }
         self.status.review_id = None;
         self.still_notice = None;
@@ -284,12 +466,32 @@ impl Owner {
                 self.block = None;
             }
         }
+        if let Some(review) = &self.pending {
+            let reason = match self.status.pause_cause {
+                Some(PauseCause::Review(reason)) => reason,
+                _ => ReviewRejection::AuthorityLost,
+            };
+            self.review_fact(review.prompt.review_id, ReviewDisposition::Rejected(reason));
+        }
         self.pending = None;
         self.status.observation_id = None;
         self.last = None;
         self.client_observation = None;
         self.annotations = None;
+        self.remote
+            .transition(crate::host::ExternalTurnState::Cancelled);
+        self.remote.view = None;
         let drained = self.drain_cancelled(true, cause).await;
+        if state == Terminated
+            && let Some((surface, _)) = self.desktop.external()
+        {
+            surface.revoke();
+        }
+        self.settle_attempt(&Err(ControlError::Blocked(state)));
+        self.takeover_settled();
+        if self.remote.inflight.is_some() {
+            self.external_result(Err(ControlError::Blocked(state)), None);
+        }
         self.record_outcome(if state == Terminated {
             CommandOutcome::Stopped
         } else {
@@ -300,6 +502,7 @@ impl Owner {
                 self.authority.revoke();
             }
             self.status.state = Paused;
+            self.status.error_pause = self.status.pause_cause.is_none();
         }
         self.finish_command();
         // A replacement command draws Running in its cancellable capture job.
@@ -330,7 +533,12 @@ impl Owner {
                     None => None,
                 }
             },
-            self.desktop.release_all_inputs(),
+            async {
+                if self.holding.is_some() {
+                    return Ok(());
+                }
+                hold::release(&self.desktop).await
+            },
             async {
                 if flush_playback && let Some(audio) = &self.audio {
                     audio.flush_playback().await?;
@@ -338,10 +546,13 @@ impl Owner {
                 Ok::<_, AudioError>(())
             }
         );
+        if self.holding.is_none() {
+            self.released(released.is_ok());
+        }
         if let Some((work, completion)) = drained {
-            self.record_work(&work);
             // Withdrawal suppresses the tool response, not the grant holder's outcome.
             if !matches!(completion, Completion::Observed(..)) {
+                self.record_work(&work);
                 self.record_outcome(match interrupted {
                     ControlError::Blocked(Terminated) => CommandOutcome::Stopped,
                     ControlError::Model(ModelError::Cancelled) => CommandOutcome::Cancelled,
@@ -411,11 +622,14 @@ impl Owner {
             }
         }
         if let Err(error) = &released {
-            self.record_outcome(CommandOutcome::Failed);
+            self.record_failure(FailureDetail::new(
+                FailureStage::Desktop,
+                FailureKind::Failed,
+            ));
             self.report_error(error);
         }
         if let Err(error) = &flushed {
-            self.record_outcome(CommandOutcome::Failed);
+            self.record_failure(FailureDetail::new(FailureStage::Audio, FailureKind::Failed));
             self.report_error(error);
         }
         released?;
@@ -436,16 +650,33 @@ impl Owner {
                 _ => *current = outcome,
             }
         }
-        merge(&mut self.turn_outcome, outcome);
-        if let Some((_, current)) = &mut self.terminal {
-            merge(current, outcome);
-        }
+        merge(&mut self.report.outcome, outcome);
     }
 
     pub(super) fn begin_turn(&mut self) {
         if self.turn.is_none() {
+            self.motion.clear();
             self.still_notice = None;
+            self.turn_id += 1;
+            let origin = ProposalOrigin {
+                turn_id: self.turn_id,
+                ..self.proposal_origin()
+            };
+            self.authority.commit(origin.clone());
+            self.emit(SessionFact::TurnOpened {
+                origin: origin.clone(),
+                binding: self.binding.reference,
+            });
+            if self.redirect_deadline.is_none() {
+                self.verify_budget = work::VerifyBudget::default();
+            }
             self.turn = Some(Turn {
+                deadline: self
+                    .redirect_deadline
+                    .take()
+                    .unwrap_or_else(|| Instant::now() + self.brain_timeout),
+                origin,
+                answer: String::new(),
                 still_requested: false,
                 started: Instant::now(),
                 generation_id: self.status.generation_id,
@@ -453,13 +684,14 @@ impl Owner {
             });
             self.dry_run_steps.clear();
             self.active_step = None;
-            self.turn_id += 1;
-            self.turn_outcome = CommandOutcome::Completed;
-            self.verify_budget = work::VerifyBudget::default();
+            self.report = CommandReport::default();
         }
     }
 
     pub(super) fn acquire_voice_grant(&mut self) -> Result<(), ControlError> {
+        if self.config.execution_mode == ExecutionMode::Guide {
+            return Ok(());
+        }
         if self.voice_grant.is_none() {
             self.voice_grant = Some(
                 self.authority
@@ -524,6 +756,44 @@ impl Owner {
     pub(super) fn finish_command(&mut self) {
         self.release_voice_grant();
         let turn = self.turn.take();
+        self.motion.clear();
+        self.authority.retire();
+        if self.report.outcome == CommandOutcome::Failed
+            || (self.report.outcome == CommandOutcome::AppliedUnverified
+                && self.report.failure.is_some())
+        {
+            let detail = *self.report.failure.get_or_insert(FailureDetail::new(
+                FailureStage::Control,
+                FailureKind::Failed,
+            ));
+            if let Some(t) = &turn {
+                self.report_error(ErrorReport::Failed(&t.origin, detail));
+            }
+        } else {
+            self.report.failure = None;
+        }
+        if let Some(t) = &turn {
+            if !matches!(
+                self.report.outcome,
+                CommandOutcome::Cancelled | CommandOutcome::Stopped
+            ) {
+                let user = self
+                    .context
+                    .objective
+                    .as_ref()
+                    .map(|o| o.text.clone())
+                    .unwrap_or_default();
+                self.context.commit_turn(self.turn_id, &user, &t.answer);
+                if self.report.outcome.is_success() && !blocked(self.status.state) {
+                    self.speak_final(&t.answer);
+                }
+            }
+            self.context.retire_objective(self.turn_id);
+            self.emit(SessionFact::TurnClosed {
+                origin: t.origin.clone(),
+                outcome: self.report.outcome,
+            });
+        }
         self.dry_run_steps.clear();
         self.active_step = None;
         let delta = self.usage_delta();
@@ -556,7 +826,7 @@ impl Owner {
                     );
                     if let Err(error) = sink.record(crate::telemetry::TelemetryEvent::Usage(record))
                     {
-                        tracing::warn!(%error, "Failed to record usage telemetry");
+                        tracing::warn!(kind = ?error.kind(), "Failed to record usage telemetry");
                     }
                 }
                 if let Some(turn) = turn {
@@ -573,22 +843,30 @@ impl Owner {
                     if let Err(error) =
                         sink.record(crate::telemetry::TelemetryEvent::History(record))
                     {
-                        tracing::warn!(%error, "Failed to record history telemetry");
+                        tracing::warn!(kind = ?error.kind(), "Failed to record history telemetry");
                     }
                 }
             });
         }
         let had_command = self.command_origin.take().is_some();
-        let outcome = std::mem::replace(&mut self.turn_outcome, CommandOutcome::Completed);
-        if let Some((reply, outcome)) = self.terminal.take() {
-            self.overlay.set_companion_outcome(outcome);
-            let _ = reply.send(Ok(outcome));
-        } else if had_command {
-            self.overlay.set_companion_outcome(outcome);
+        let report = std::mem::take(&mut self.report);
+        if had_command || self.terminal.is_some() {
+            self.overlay.set_companion_outcome(report.outcome);
+        }
+        if let Some(reply) = self.terminal.take() {
+            let _ = reply.send(Ok(report));
         }
     }
 
     pub(super) fn record_work(&mut self, work: &Work) {
+        self.record_policy();
+        if matches!(work.entry, Some(TextEntryEvidence::Protected)) {
+            self.protected_input = true;
+            self.stream.set_protected_input(true);
+        }
+        if let Some(frame) = &work.last {
+            self.publish_observation(frame);
+        }
         // Still exports bypass Completion::Admitted. Keep the ID the Brain
         // can use to cancel before review replaces the last observation.
         if let Some(pending) = &self.pending

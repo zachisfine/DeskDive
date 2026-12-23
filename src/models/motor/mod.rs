@@ -92,12 +92,12 @@ pub(crate) fn is_explicit_query(query: &str) -> bool {
 
 pub(crate) fn is_explicit(target: &Target) -> bool {
     match target {
-        Target::Point(_) => true,
+        Target::Point(_) | Target::Node(_) => true,
         Target::Query(query) => is_explicit_query(query),
     }
 }
 
-fn center(bounds: Rect, screen: Rect) -> Result<NormPoint, ModelError> {
+pub(crate) fn center(bounds: Rect, screen: Rect) -> Result<NormPoint, ModelError> {
     let axis = |origin: i32, length: u32, start: i32, size: u32| {
         let offset = i64::from(origin) - i64::from(start);
         if length == 0 || offset < 0 || offset + i64::from(length) > i64::from(size) {
@@ -118,6 +118,7 @@ pub(crate) fn resolve_explicit(
     screen: Rect,
 ) -> Result<Option<(NormPoint, Option<Rect>)>, ModelError> {
     match target {
+        Target::Node(_) => Err(ModelError::Config("Unresolved semantic node".into())),
         Target::Point(p) if valid_point(*p) => Ok(Some((*p, None))),
         Target::Point(_) => Err(ModelError::Config("Invalid normalized point".into())),
         Target::Query(query) => {

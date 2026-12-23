@@ -352,6 +352,7 @@ fn wayland_input_monitor(
 async fn wayland_display(
     report: &mut Report,
     request: CaptureRequest,
+    exclusions: &[String],
     _wayland_monitor: bool,
 ) -> Result<(), super::Error> {
     use deskdive::session::Session;
@@ -436,6 +437,7 @@ async fn wayland_display(
             return Ok(());
         }
     };
+    desktop.configure_exclusions(exclusions)?;
     let obs = match desktop.observe(request).await {
         Ok(obs) => obs,
         Err(e) => {
@@ -481,6 +483,7 @@ async fn display(
     report: &mut Report,
     hud: overlay::HudOptions,
     request: CaptureRequest,
+    exclusions: &[String],
     _wayland_monitor: bool,
 ) -> Result<(), super::Error> {
     #[cfg(target_os = "linux")]
@@ -536,7 +539,7 @@ async fn display(
                     report.check(DoctorCheckDisplayControl, true, note, "");
                 }
                 if control.backend == Session::Wayland {
-                    return wayland_display(report, request, _wayland_monitor).await;
+                    return wayland_display(report, request, exclusions, _wayland_monitor).await;
                 }
                 session == Session::Wayland && control.backend == Session::X11
             }
@@ -561,6 +564,7 @@ async fn display(
     };
     #[cfg(not(target_os = "linux"))]
     let (desktop, xwayland) = (deskdive::desktop::platform_desktop()?, false);
+    desktop.configure_exclusions(exclusions)?;
     let caps = desktop.capabilities();
     let monitoring = caps.physical_input_monitoring
         && !matches!(
@@ -886,7 +890,15 @@ pub async fn run_with_options(
         monitor_id: config.control.monitor_id.clone(),
         ..Default::default()
     };
-    if let Err(e) = display(&mut report, hud, request, config.control.wayland_monitor).await {
+    if let Err(e) = display(
+        &mut report,
+        hud,
+        request,
+        &config.privacy.excluded_apps,
+        config.control.wayland_monitor,
+    )
+    .await
+    {
         let message = e.to_string();
         let fix = desktop_error_fix(&message);
         report.check(DoctorCheckDesktop, false, message, fix);

@@ -1,6 +1,9 @@
 use super::*;
 use core_graphics::event::{CGEventTap, CGEventTapOptions, CGEventTapPlacement, CallbackResult};
-use std::{cell::Cell, ffi::c_void};
+use std::{
+    cell::{Cell, RefCell},
+    ffi::c_void,
+};
 
 unsafe extern "C" {
     static kCFRunLoopDefaultMode: *const c_void;
@@ -35,7 +38,12 @@ fn button_on_overlay(
     filter::button_on_overlay(source, hud.ids, target, recipient, hit)
 }
 
-fn classify(event: &CGEvent, kind: Event, screens: &[Screen]) -> Option<InputEvent> {
+fn classify(
+    event: &CGEvent,
+    kind: Event,
+    screens: &[Screen],
+    f8: &mut PhysicalF8,
+) -> Option<InputEvent> {
     use Event::*;
     let source = filter::event_source(
         event.get_integer_value_field(Field::EVENT_SOURCE_UNIX_PROCESS_ID),
@@ -47,7 +55,7 @@ fn classify(event: &CGEvent, kind: Event, screens: &[Screen]) -> Option<InputEve
             let loc = event.location();
             let wake_hover = HUD.lock().unwrap().visible.is_some_and(|h| {
                 h.pill_surface.is_some_and(|s| s.contains(&loc))
-                    && h.pill_ignoring != !h.pill.is_some_and(|p| p.contains(&loc))
+                    && h.pill_ignoring == h.pill.is_some_and(|p| p.contains(&loc))
             });
             if wake_hover {
                 crate::overlay::NativeOverlay::wake_hover();
@@ -90,22 +98,25 @@ fn classify(event: &CGEvent, kind: Event, screens: &[Screen]) -> Option<InputEve
         },
         KeyDown | KeyUp | FlagsChanged => {
             let code = event.get_integer_value_field(Field::KEYBOARD_EVENT_KEYCODE) as u16;
-            if code == KeyCode::ESCAPE
-                && matches!(kind, KeyDown)
-                && event.get_integer_value_field(Field::KEYBOARD_EVENT_AUTOREPEAT) != 0
-            {
+            let repeat = event.get_integer_value_field(Field::KEYBOARD_EVENT_AUTOREPEAT) != 0;
+            if code == KeyCode::ESCAPE && matches!(kind, KeyDown) && repeat {
                 return None;
             }
-            // Takeover needs no keystroke data beyond the Escape distinction.
-            let key = if code == KeyCode::ESCAPE {
-                "Escape"
+            if code == KeyCode::F8 && matches!(kind, KeyDown | KeyUp) {
+                f8.edge(source, matches!(kind, KeyDown), repeat)?
             } else {
-                "Key"
+                // Never expose ordinary key identities to the event stream.
+                let key = if code == KeyCode::ESCAPE {
+                    "Escape"
+                } else {
+                    "Key"
+                }
+                .into();
+                let pressed = matches!(kind, KeyDown)
+                    || (matches!(kind, FlagsChanged)
+                        && event.get_flags().intersects(modifier(code)));
+                InputKind::Key { key, pressed }
             }
-            .into();
-            let pressed = matches!(kind, KeyDown)
-                || (matches!(kind, FlagsChanged) && event.get_flags().intersects(modifier(code)));
-            InputKind::Key { key, pressed }
         }
         _ => return None,
     };
@@ -133,6 +144,7 @@ pub(super) fn events(
         .name("Quartz input".into())
         .spawn(move || {
             let stopped = Cell::new(None);
+            let f8 = RefCell::new(PhysicalF8::default());
             let result = CGEventTap::with_enabled(
                 Tap::AnnotatedSession,
                 CGEventTapPlacement::HeadInsertEventTap,
@@ -156,7 +168,8 @@ pub(super) fn events(
                 |_, kind, event| {
                     if matches!(kind, TapDisabledByTimeout | TapDisabledByUserInput) {
                         stopped.set(Some("CGEventTap disabled"));
-                    } else if let Some(event) = classify(event, kind, &screens.read().unwrap())
+                    } else if let Some(event) =
+                        classify(event, kind, &screens.read().unwrap(), &mut f8.borrow_mut())
                         && tx.try_send(Ok(event)).is_err()
                     {
                         stopped.set(Some("CGEventTap queue overflow"));
@@ -247,7 +260,8 @@ mod tests {
                 event.set_flags(Flags::CGEventFlagControl);
                 event.set_integer_value_field(Field::EVENT_SOURCE_UNIX_PROCESS_ID, pid);
                 event.set_integer_value_field(Field::EVENT_SOURCE_USER_DATA, tag);
-                let press = classify(&event, Event::KeyDown, &[]).unwrap();
+                let press =
+                    classify(&event, Event::KeyDown, &[], &mut PhysicalF8::default()).unwrap();
                 assert_eq!(press.source, source);
                 assert_eq!(
                     press.kind,
@@ -266,7 +280,8 @@ mod tests {
         let source = CGEventSource::new(Source::Private).unwrap();
         let event = CGEvent::new_keyboard_event(source, KeyCode::ESCAPE, true).unwrap();
         event.set_integer_value_field(Field::EVENT_SOURCE_UNIX_PROCESS_ID, 0);
-        let press = classify(&event, Event::KeyDown, &[]).unwrap();
+        let mut f8 = PhysicalF8::default();
+        let press = classify(&event, Event::KeyDown, &[], &mut f8).unwrap();
         assert_eq!(press.source, InputSource::Physical);
         assert_eq!(
             press.kind,
@@ -276,12 +291,33 @@ mod tests {
             }
         );
         event.set_integer_value_field(Field::KEYBOARD_EVENT_AUTOREPEAT, 1);
-        assert!(classify(&event, Event::KeyDown, &[]).is_none());
+        assert!(classify(&event, Event::KeyDown, &[], &mut f8).is_none());
         event.set_integer_value_field(Field::KEYBOARD_EVENT_AUTOREPEAT, 0);
         event.set_integer_value_field(Field::EVENT_SOURCE_USER_DATA, marker());
         assert_eq!(
-            classify(&event, Event::KeyDown, &[]).unwrap().source,
+            classify(&event, Event::KeyDown, &[], &mut f8)
+                .unwrap()
+                .source,
             InputSource::Synthetic
         );
+    }
+
+    #[test]
+    fn only_physical_f8_edges_change_the_latch() {
+        let source = CGEventSource::new(Source::Private).unwrap();
+        let event = CGEvent::new_keyboard_event(source, KeyCode::F8, true).unwrap();
+        let mut f8 = PhysicalF8::default();
+        let mut edge = |kind, pid, repeat| {
+            event.set_integer_value_field(Field::EVENT_SOURCE_UNIX_PROCESS_ID, pid);
+            event.set_integer_value_field(Field::KEYBOARD_EVENT_AUTOREPEAT, repeat);
+            classify(&event, kind, &[], &mut f8).and_then(|event| event.f8_edge(true))
+        };
+        assert_eq!(edge(Event::KeyDown, 12, 0), None);
+        assert_eq!(edge(Event::KeyDown, 0, 1), None);
+        assert_eq!(edge(Event::KeyDown, 0, 0), Some(F8Edge::Down));
+        assert_eq!(edge(Event::KeyDown, 0, 0), None);
+        assert_eq!(edge(Event::KeyUp, 12, 0), None);
+        assert_eq!(edge(Event::KeyUp, 0, 0), Some(F8Edge::Up));
+        assert_eq!(edge(Event::KeyUp, 0, 0), None);
     }
 }

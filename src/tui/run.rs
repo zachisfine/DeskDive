@@ -983,6 +983,9 @@ fn command(path: Option<&Path>, hud: &HudOptions, session: Option<&str>) -> io::
             cmd.args([key, s]);
         }
     }
+    if let Some(monitor) = &hud.monitor_id {
+        cmd.arg(format!("--hud-monitor={monitor}"));
+    }
     if let Some(scale) = hud.scale {
         cmd.args(["--hud-scale", &scale.to_string()]);
     }
@@ -1126,21 +1129,23 @@ fn input() -> tokio::sync::mpsc::Receiver<io::Result<Event>> {
     });
     rx
 }
-fn key(event: Event, paste: impl FnOnce(&str), restore: &Restore) -> Option<KeyCode> {
+fn key(
+    event: Event,
+    paste: impl FnOnce(&str),
+) -> Result<Option<KeyCode>, crate::cli::ExitStatusCode> {
     if let Event::Paste(value) = event {
         paste(&value);
-        return None;
+        return Ok(None);
     }
     if let Event::Key(k) = event
         && matches!(k.kind, KeyEventKind::Press | KeyEventKind::Repeat)
     {
         if k.modifiers.contains(KeyModifiers::CONTROL) && k.code == Char('c') {
-            restore.restore();
-            std::process::exit(130);
+            return Err(crate::cli::ExitStatusCode::SigInt);
         }
-        return Some(k.code);
+        return Ok(Some(k.code));
     }
-    None
+    Ok(None)
 }
 
 pub async fn run(
@@ -1148,7 +1153,7 @@ pub async fn run(
     hud: HudOptions,
     ipc: &dyn DaemonIpc,
     ledger: &JsonlLedger,
-) -> Result<(), Error> {
+) -> Result<crate::cli::ExitStatusCode, Error> {
     run_with_session(path, hud, None, ipc, ledger).await
 }
 enum Reply {
@@ -1165,7 +1170,7 @@ pub async fn run_with_session(
     session: Option<String>,
     ipc: &dyn DaemonIpc,
     ledger: &JsonlLedger,
-) -> Result<(), Error> {
+) -> Result<crate::cli::ExitStatusCode, Error> {
     let root = default_config_dir().ok_or_else(|| io::Error::from(io::ErrorKind::NotFound))?;
     let display = Display::detect();
     let config = detect_config(path).map_err(|e| {
@@ -1195,10 +1200,10 @@ pub async fn run_with_session(
             terminal.draw(|frame| wizard.render(frame, ""))?;
             tokio::select! {
                 Some(event)=events.recv()=>{
-                    let Some(k)=key(event?,|s|wizard.paste(s),&restore) else{continue};
+                    let k=match key(event?,|s|wizard.paste(s)){Ok(Some(k))=>k,Ok(None)=>continue, Err(code)=>return Ok(code)};
                     match wizard.handle(k){
                         WizardAction::Continue=>{}
-                        WizardAction::Quit=>return Ok(()),
+                        WizardAction::Quit=>return Ok(crate::cli::ExitStatusCode::Ok),
                         WizardAction::SelfCheck=>{
                             hud.locale=wizard.locale;
                             checks.push(process(command(None,&hud,session.as_deref())?,&Action::Check))
@@ -1249,13 +1254,13 @@ pub async fn run_with_session(
         tokio::select! {
             _=timer.tick()=>refresh=true,
             Some(event)=events.recv()=>{
-                let Some(k)=key(event?,|s|app.paste(s),&restore) else{continue};
+                let k=match key(event?,|s|app.paste(s)){Ok(Some(k))=>k,Ok(None)=>continue, Err(code)=>return Ok(code)};
                 steer_timed_out = false;
                 let old=app.tab;
                 let action=app.handle(k);
                 if app.tab!=old{app.activity_refresh(ledger)}
                 match action{
-                    Action::Quit=>return Ok(()),
+                    Action::Quit=>return Ok(crate::cli::ExitStatusCode::Ok),
                     Action::None=>{}
                     Action::Request(IpcRequest::StatusCurrent)=>refresh=true,
                     Action::Request(req)=>{

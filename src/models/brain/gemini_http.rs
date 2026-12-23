@@ -70,23 +70,13 @@ impl Codec for Gemini {
     fn user(&self, text: &str) -> Value {
         json!({"role":"user","parts":[{"text":text}]})
     }
-    fn attach_image(&self, turn: &mut Vec<Value>, data: String, _: &str) -> Result<(), ModelError> {
+    fn attach_image(&self, turn: &mut Vec<Value>, data: &str, _: &str) -> Result<(), ModelError> {
         let last = turn.last_mut().ok_or_else(invalid_response)?;
         last["parts"]
             .as_array_mut()
             .ok_or_else(invalid_response)?
             .push(json!({"inlineData":{"mimeType":"image/jpeg","data":data}}));
         Ok(())
-    }
-
-    fn prune_images(&self, turn: &mut [Value]) {
-        for item in turn {
-            if item["role"] == "user"
-                && let Some(parts) = item["parts"].as_array_mut()
-            {
-                parts.retain(|part| part.get("inlineData").is_none());
-            }
-        }
     }
 
     fn answer(&self, call: &Call, result: &Value) -> Value {
@@ -105,20 +95,17 @@ impl Codec for Gemini {
         cfg: &Settings,
         mut tools: Vec<Value>,
         epoch: &HttpEpoch,
-        history: &[Value],
-        turn: &[Value],
-    ) -> reqwest::RequestBuilder {
+        messages: Vec<Value>,
+    ) -> Result<reqwest::RequestBuilder, ModelError> {
         for tool in &mut tools {
             strip_additional_properties(tool);
         }
-        let mut body = json!({
-            "contents":history.iter().chain(turn).collect::<Vec<_>>(),
-            "tools":[{"functionDeclarations":tools}]
-        });
+        let mut body = json!({"tools":[{"functionDeclarations":tools}]});
+        body["contents"] = Value::Array(messages);
         if !epoch.prefix.is_empty() {
             body["systemInstruction"] = json!({"parts":[{"text":epoch.prefix}]});
         }
-        cfg.transport.post("").json(&body)
+        Ok(cfg.transport.post("").json(&body))
     }
 
     fn absorb(&self, reply: &mut Reply, mut record: Value) -> Result<bool, AttemptError> {
@@ -172,4 +159,18 @@ impl Codec for Gemini {
             items: vec![json!({"role":"model","parts":reply.parts})],
         })
     }
+}
+
+#[tokio::test]
+async fn replay_keeps_signed_parts_in_order_and_one_inline_image() {
+    let parts = json!([{"thought":true,"thoughtSignature":"opaque"},{"text":"ok"}]);
+    let body = crate::models::exchange::bounded::tests::two_frames(
+        "gemini-http",
+        &[json!({"candidates":[{"finishReason":"STOP","content":{"parts":parts}}]})],
+    )
+    .await;
+    let contents = &body["contents"];
+    assert_eq!(contents[0]["parts"], json!([{"text":"first"}]));
+    assert_eq!(contents[1]["parts"], parts);
+    assert!(contents[2]["parts"][1]["inlineData"]["data"].is_string());
 }

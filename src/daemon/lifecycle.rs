@@ -121,6 +121,8 @@ pub struct UplinkProgressPage {
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct DaemonStatus {
+    #[serde(default, skip_serializing_if = "crate::control::is_false")]
+    pub prompt_report: bool,
     pub session: ControlStatus,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub still_export: Option<crate::control::StillExportNotice>,

@@ -179,7 +179,7 @@ pub(super) fn local_command(text: &str) -> bool {
     }
 }
 
-fn shell(text: &str) -> bool {
+pub(super) fn shell(text: &str) -> bool {
     text.to_ascii_lowercase()
         .split(|c: char| !c.is_ascii_alphanumeric() && c != '-')
         .any(|word| {
@@ -279,11 +279,27 @@ pub(super) fn destructive(label: &str) -> bool {
         })
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(super) enum Effect {
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Effect {
     ReadOnly,
     DesktopInput,
+    ExternalInput,
     StillExport,
+}
+
+impl Effect {
+    pub const fn requires_execution_authority(self) -> bool {
+        !matches!(self, Self::ReadOnly)
+    }
+
+    pub const fn requires_target_preflight(self) -> bool {
+        self.is_actuation()
+    }
+
+    pub const fn is_actuation(self) -> bool {
+        matches!(self, Self::DesktopInput | Self::ExternalInput)
+    }
 }
 
 pub(super) fn effect(update: &Update) -> Effect {
@@ -337,7 +353,9 @@ pub(super) fn protected_entry(update: &Update) -> bool {
                 .iter()
                 .position(|key| command_modifier(key))
                 .unwrap_or(chord.len());
-            chord[..command].iter().any(|key| printable(key))
+            (chord.iter().any(|k| k.eq_ignore_ascii_case("shift"))
+                && chord.iter().any(|k| k.eq_ignore_ascii_case("insert")))
+                || chord[..command].iter().any(|key| printable(key))
                 || chord[command..]
                     .iter()
                     .any(|key| key.eq_ignore_ascii_case("v"))
@@ -439,7 +457,7 @@ pub(super) fn details(
     application: Option<String>,
 ) -> Arc<crate::overlay::ReviewDetails> {
     use crate::overlay::{ReviewAction, ReviewDetails};
-    if application.is_some() {
+    if application.is_some() && protected_entry(update) {
         // Show the operation and its extent without echoing private input.
         let action = match update {
             Update::Ready(Action::Text(text)) => ReviewAction::Text {
@@ -473,6 +491,7 @@ pub(super) fn details(
         });
     }
     let target_text = |t: &Target| match t {
+        Target::Node(id) => Some(format!("#{id}")),
         Target::Query(q) => Some(q.trim().to_owned()).filter(|s| !s.is_empty()),
         Target::Point(p) => Some(format!("{:.0}%, {:.0}%", p.x * 100., p.y * 100.)),
     };
@@ -574,9 +593,13 @@ pub(super) fn details(
                 },
             };
             ReviewDetails {
+                application: if action == ReviewAction::LaunchApp {
+                    application
+                } else {
+                    None
+                },
                 action,
                 target: Some(target.trim().to_owned()).filter(|s| !s.is_empty()),
-                application: None,
                 display: None,
                 effect: Some(expected_effect.trim().to_owned()).filter(|s| !s.is_empty()),
             }
@@ -752,6 +775,21 @@ pub(super) fn recheck(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn authority_and_target_requirements_are_distinct() {
+        assert!(!CommandOrigin::Companion.can_remember());
+        for (effect, authority, input) in [
+            (Effect::ReadOnly, false, false),
+            (Effect::DesktopInput, true, true),
+            (Effect::ExternalInput, true, true),
+            (Effect::StillExport, true, false),
+        ] {
+            assert_eq!(effect.requires_execution_authority(), authority);
+            assert_eq!(effect.requires_target_preflight(), input);
+            assert_eq!(effect.is_actuation(), input);
+        }
+    }
 
     fn obs_with(frame: image::RgbaImage) -> Observation {
         Observation {

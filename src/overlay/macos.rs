@@ -314,6 +314,10 @@ impl Surfaces for Panels {
         self.call(|windows| Ok(windows.excluded))
     }
 
+    fn confirm_pill_visible(&mut self) -> ResultOf<()> {
+        self.call(Windows::confirm_pill_visible)
+    }
+
     fn workspace(&self) -> Result<Rect, OverlayError> {
         let displays = self.call(|_| {
             screens()

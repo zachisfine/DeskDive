@@ -39,6 +39,7 @@ pub(super) fn goal(action: Action) -> Result<MotorGoal, ControlError> {
         }
     };
     let valid = |target: &Target| match target {
+        Target::Node(_) => true,
         Target::Point(point) => canvas::point(*point),
         Target::Query(query) => !query.trim().is_empty(),
     };
@@ -121,7 +122,15 @@ impl Work {
     ) -> Result<(Receipt, Option<Rect>), ControlError> {
         let started_at = Instant::now();
         let id = before.observation_id;
-        let targets = if self.continuous && needs_continuous_samples(&goal) {
+        let targets = if let MotorGoal::Locate {
+            query: Target::Node(id),
+        } = &goal
+        {
+            let (point, bounds) = self
+                .node_location(*id, before.bounds)
+                .map_err(DesktopError::Preflight)?;
+            vec![(point, Some(bounds))]
+        } else if self.continuous && needs_continuous_samples(&goal) {
             match self.stream_motion(before, &goal).await? {
                 StreamOutcome::Receipt(receipt, roi) => return Ok((receipt, roi)),
                 StreamOutcome::Targets(targets) => targets,
@@ -215,6 +224,15 @@ impl Work {
         source: Rect,
         target: &Target,
     ) -> Result<HudTarget, ControlError> {
+        if let Target::Node(id) = target {
+            let (center, bounds) = self
+                .node_location(*id, source)
+                .map_err(DesktopError::Preflight)?;
+            return Ok(HudTarget {
+                point: center.to_pixel(source)?,
+                bounds: Some(bounds),
+            });
+        }
         let (point, bounds, screen) =
             if let Some((point, bounds)) = motor::resolve_explicit(target, source)? {
                 (point, bounds, source)
@@ -350,7 +368,6 @@ impl Work {
                 };
                 let index = match candidates.len() {
                     0 => return Err(ModelError::Protocol("Target not found".into()).into()),
-                    1 => 0,
                     _ => {
                         let input = RerankInput::grounded(query, frame, &candidates);
                         match self
@@ -833,7 +850,14 @@ impl Trajectory {
                     {
                         return Err(ModelError::Protocol("Click interval exceeded".into()).into());
                     }
-                    receipt = work.apply_now(id, Primitive::Press { button }).await?;
+                    receipt = work
+                        .apply_edge(
+                            id,
+                            Primitive::Press { button },
+                            Some(point),
+                            due + EXPIRE_TOLERANCE,
+                        )
+                        .await?;
                     *held = true;
                     telemetry::record_schedule_drift(
                         receipt.started_at.saturating_duration_since(due),
@@ -869,12 +893,14 @@ impl Trajectory {
                 tokio::task::yield_now().await;
                 check_expiry(Instant::now().saturating_duration_since(due))?;
                 receipt = work
-                    .apply_now(
+                    .apply_edge(
                         id,
                         Primitive::Scroll {
                             target: point,
                             delta: state.scroll,
                         },
+                        None,
+                        due + EXPIRE_TOLERANCE,
                     )
                     .await?;
                 telemetry::record_schedule_drift(

@@ -1,9 +1,9 @@
 //! Local storage for a single authorized Still Export.
 
-use crate::{config::ScreenshotSettings, desktop::FRAME_HISTORY_BYTES};
+use crate::{config::ScreenshotSettings, desktop::FRAME_HISTORY_BYTES, private_fs};
 use image::{ImageDecoder, ImageError, Limits, codecs::png::PngDecoder};
 use std::{
-    fs::{self, OpenOptions},
+    fs,
     io::{self, Cursor, Write},
     path::{Component, Path, PathBuf},
 };
@@ -60,6 +60,15 @@ fn check_cancel(cancel: &CancellationToken) -> Result<(), SaveError> {
     Ok(())
 }
 
+fn checked_metadata(path: &Path) -> Result<fs::Metadata, SaveError> {
+    match private_fs::reject_link(path) {
+        Ok(Some(meta)) => Ok(meta),
+        Ok(None) => Err(SaveError::Io(io::ErrorKind::NotFound)),
+        Err(e) if e.kind() == io::ErrorKind::PermissionDenied => Err(SaveError::UnsafePath),
+        Err(e) => Err(e.into()),
+    }
+}
+
 #[cfg(unix)]
 fn check_identity(original: &fs::File, current: fs::Metadata) -> Result<(), SaveError> {
     use std::os::unix::fs::MetadataExt;
@@ -76,35 +85,23 @@ fn check_identity(original: &fs::File, current: fs::Metadata) -> Result<(), Save
 fn open_directory(dir: &Path) -> Result<(fs::File, PathBuf), SaveError> {
     use std::os::{fd::AsRawFd, unix::fs::OpenOptionsExt};
 
-    // Linux UAPI. libc is only available with the optional Wayland feature.
-    const O_PATH: i32 = if cfg!(any(target_arch = "sparc", target_arch = "sparc64")) {
-        0x1000000
-    } else {
-        0x200000
-    };
-    const O_NOFOLLOW: i32 = if cfg!(any(
-        target_arch = "arm",
-        target_arch = "aarch64",
-        target_arch = "powerpc",
-        target_arch = "powerpc64",
-        target_arch = "m68k"
-    )) {
-        0x8000
-    } else {
-        0x20000
-    };
-    let mut options = OpenOptions::new();
-    options.read(true).custom_flags(O_PATH | O_NOFOLLOW);
+    let mut options = fs::File::options();
+    options
+        .read(true)
+        .custom_flags(libc::O_PATH | libc::O_DIRECTORY | libc::O_NOFOLLOW);
     let mut path = PathBuf::from("/");
     let mut handle = options.open(&path)?;
     for part in dir.components() {
         if part == Component::RootDir {
             continue;
         }
-        handle = options.open(path.join(part))?;
-        if !handle.metadata()?.is_dir() {
+        let next = path.join(part);
+        let meta = checked_metadata(&next)?;
+        if !meta.is_dir() {
             return Err(SaveError::UnsafePath);
         }
+        handle = options.open(next)?;
+        check_identity(&handle, meta)?;
         path = PathBuf::from(format!("/proc/self/fd/{}", handle.as_raw_fd()));
     }
     Ok((handle, path))
@@ -137,18 +134,10 @@ fn checked_directory(dir: &Path) -> Result<PathBuf, SaveError> {
     let mut path = PathBuf::new();
     for part in dir.components() {
         path.push(part);
-        if let Component::Normal(_) = part {
-            let meta = path.symlink_metadata()?;
-            if !meta.is_dir() {
-                return Err(SaveError::UnsafePath);
-            }
-            #[cfg(windows)]
-            {
-                use std::os::windows::fs::MetadataExt;
-                if meta.file_attributes() & 0x400 != 0 {
-                    return Err(SaveError::UnsafePath);
-                }
-            }
+        if let Component::Normal(_) = part
+            && !checked_metadata(&path)?.is_dir()
+        {
+            return Err(SaveError::UnsafePath);
         }
     }
     Ok(path)
@@ -216,18 +205,11 @@ pub fn stage_png(
     let dir = checked_directory(&configured)?;
     let name = format!("deskdive-{}", Uuid::new_v4());
     let temp = dir.join(format!(".{name}.tmp"));
-    let mut options = OpenOptions::new();
-    options.write(true).create_new(true);
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::OpenOptionsExt;
-        options.mode(0o600);
-    }
     let mut pending = PendingScreenshot {
         configured,
         #[cfg(target_os = "linux")]
         directory,
-        file: options.open(&temp)?,
+        file: private_fs::create_private(&temp)?,
         temp,
         target: dir.join(format!("{name}.png")),
         cancel: cancel.clone(),
@@ -242,7 +224,7 @@ impl PendingScreenshot {
     fn check_temp(&self) -> Result<(), SaveError> {
         #[cfg(not(target_os = "linux"))]
         checked_directory(&self.configured)?;
-        let current = self.temp.symlink_metadata()?;
+        let current = checked_metadata(&self.temp)?;
         if !current.is_file() {
             return Err(SaveError::UnsafePath);
         }
@@ -253,6 +235,8 @@ impl PendingScreenshot {
 
     /// Publish atomically without replacing an existing name. Success carries no path.
     pub fn commit(self) -> Result<(), SaveError> {
+        // Publication adds a second link until Drop removes the temporary name.
+        private_fs::verify_private(&self.file, true).map_err(|_| SaveError::UnsafePath)?;
         #[cfg(target_os = "linux")]
         check_identity(
             &self.directory,
@@ -400,6 +384,29 @@ mod tests {
         assert_ne!(temp.extension().unwrap(), "png");
         assert!(files.next().is_none());
         drop(pending);
+        assert_eq!(fs::read_dir(dir.path()).unwrap().count(), 0);
+    }
+
+    #[test]
+    fn refuses_an_extra_link_before_publication_and_cleans_only_the_temp() {
+        let dir = tempfile::tempdir().unwrap();
+        let bytes = png();
+        let pending = stage_png(&settings(dir.path()), &bytes, &CancellationToken::new()).unwrap();
+        let alias = dir.path().join("alias");
+        fs::hard_link(&pending.temp, &alias).unwrap();
+        assert_eq!(pending.commit(), Err(SaveError::UnsafePath));
+        assert_eq!(fs::read(alias).unwrap(), bytes);
+        assert_eq!(fs::read_dir(dir.path()).unwrap().count(), 1);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn rechecks_private_mode_before_publication() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = tempfile::tempdir().unwrap();
+        let pending = stage_png(&settings(dir.path()), &png(), &CancellationToken::new()).unwrap();
+        fs::set_permissions(&pending.temp, fs::Permissions::from_mode(0o644)).unwrap();
+        assert_eq!(pending.commit(), Err(SaveError::UnsafePath));
         assert_eq!(fs::read_dir(dir.path()).unwrap().count(), 0);
     }
 

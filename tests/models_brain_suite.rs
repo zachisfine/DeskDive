@@ -75,12 +75,15 @@ fn profile(listener: &TcpListener, adapter: &str) -> ProfileConfig {
         adapter: adapter.into(),
         model: Some("fixture".into()),
         api_key_env: None,
+        // The loopback Responses fixture explicitly supports client replay.
+        supports_store_false: (adapter == "openai-responses").then_some(true),
         endpoint: Some(format!("http://{}/v1", listener.local_addr().unwrap())),
         thinking: None,
         reasoning_effort: None,
         cache: None,
         timeout_secs: None,
         vision_max_edge: None,
+        ..Default::default()
     }
 }
 
@@ -839,18 +842,19 @@ async fn openai_resizes_and_replaces_screens_including_post_tool_images() {
         assert_eq!(fresh_messages[..3], messages[..3]);
         assert_eq!(
             fresh_messages[3],
-            json!({"role":"user","content":"[prior screenshot omitted]"})
+            json!({"role":"assistant","content":"seen"})
         );
-        assert_eq!(fresh_messages[5]["content"][1]["type"], "image_url");
+        assert_eq!(fresh_messages[4]["content"][0]["text"], "look again");
+        assert_eq!(fresh_messages[4]["content"][1]["type"], "image_url");
         fresh.chat(&[json!({"content":"updated"})], "stop").await;
 
         let follow = Request::read(&listener).await;
         let body = follow.json();
         let messages = body["messages"].as_array().unwrap();
-        assert_eq!(&messages[..5], &fresh_messages[..5]);
-        assert_eq!(messages[5], json!({"role":"user","content":"look again"}));
+        assert_eq!(&messages[..4], &fresh_messages[..4]);
+        assert_eq!(messages[4], json!({"role":"user","content":"look again"}));
         assert!(!body.to_string().contains("data:image/jpeg"));
-        assert_eq!(messages[7], json!({"role":"user","content":"follow up"}));
+        assert_eq!(messages[6], json!({"role":"user","content":"follow up"}));
         follow.chat(&[json!({"content":"done"})], "stop").await;
     });
     run(
@@ -936,10 +940,7 @@ data: {"type":"message_stop"}
 
         let req = Request::read(&listener).await;
         let pruned = &req.json()["messages"];
-        assert_eq!(
-            pruned[0]["content"],
-            json!([{"type":"text","text":"start"}])
-        );
+        assert_eq!(pruned[0]["content"], "start");
         assert_eq!(pruned[1], messages[1]);
         assert_eq!(pruned[2]["role"], "user");
         assert_eq!(pruned[2]["content"], json!([messages[2]["content"][0]]));
@@ -1360,6 +1361,14 @@ async fn accept_live_connection(listener: &TcpListener) -> TcpStream {
 }
 
 async fn live_server(listener: &TcpListener, tools: bool) -> TestSocket {
+    live_server_with_capabilities(listener, tools, json!({})).await
+}
+
+async fn live_server_with_capabilities(
+    listener: &TcpListener,
+    tools: bool,
+    capabilities: Value,
+) -> TestSocket {
     let mut ws = accept_hdr_async(
         accept_live_connection(listener).await,
         |req: &WsRequest, res: WsResponse| {
@@ -1384,8 +1393,232 @@ async fn live_server(listener: &TcpListener, tools: bool) -> TestSocket {
     assert!(setup["inputAudioTranscription"].is_object());
     assert!(setup["outputAudioTranscription"].is_object());
     assert_eq!(setup["tools"][0]["functionDeclarations"].is_array(), tools);
-    send(&mut ws, json!({"setupComplete":{}})).await;
+    if !tools {
+        assert!(setup.get("tools").is_none());
+        assert!(setup.get("systemInstruction").is_none());
+    }
+    send(
+        &mut ws,
+        json!({"setupComplete":{"capabilities":capabilities}}),
+    )
+    .await;
     ws
+}
+
+#[tokio::test]
+async fn tool_free_live_route_converses_and_rejects_actuation_in_every_mode() {
+    use deskdive::{
+        config::{AppConfig, EnvFileStore},
+        control::ExecutionMode,
+        models::{BrainPlan, Catalog, RoutePlan},
+    };
+    for mode in [
+        ExecutionMode::Standard,
+        ExecutionMode::StepConfirm,
+        ExecutionMode::DryRun,
+        ExecutionMode::Guide,
+    ] {
+        for tools in [false, true] {
+            let listener = bind().await;
+            let app = AppConfig::from_toml_str(&format!(
+                "version=1\n[routing]\nbrain='peer'\n[providers.peer]\nkind='gemini-live'\nmodel='fixture'\nendpoint='ws://{}'\napi_key_env='CARGO_PKG_NAME'\ntools={tools}",
+                listener.local_addr().unwrap()
+            )).unwrap();
+            let plan = RoutePlan::resolve(&app, &Catalog::builtin()).unwrap();
+            let BrainPlan::Remote(route) = &plan.brain else {
+                panic!("expected remote Brain")
+            };
+            assert_eq!(route.capabilities.structured_tools, tools);
+            assert!(route.capabilities.duplex_audio && route.capabilities.vision_input);
+            let dir = tempfile::tempdir().unwrap();
+            let models = plan
+                .bind(&app, &EnvFileStore::new(dir.path().join("keys")), None)
+                .unwrap();
+            assert!(models.capabilities.brain_audio_input && models.capabilities.brain_video);
+            let (tx, rx) = unbounded();
+            let mut ctx = context();
+            ctx.execution_mode = mode;
+            tx.unbounded_send(BrainInput::Text("describe the screen".into()))
+                .unwrap();
+            tx.unbounded_send(frame(11, 8, 8)).unwrap();
+            tx.unbounded_send(BrainInput::Audio(vec![100, -100]))
+                .unwrap();
+            let mut events = models.brain.open(ctx, rx.boxed());
+            let server = async {
+                let mut ws =
+                    tokio_tungstenite::accept_async(accept_live_connection(&listener).await)
+                        .await
+                        .unwrap();
+                let setup = receive(&mut ws).await;
+                if mode == ExecutionMode::Guide {
+                    assert!(setup["setup"]["systemInstruction"]["parts"].is_array());
+                }
+                assert_eq!(setup["setup"].get("tools").is_some(), tools);
+                send(&mut ws, json!({"setupComplete":{"capabilities":{"tools":false,"vision":true,"audio_input":true,"audio_output":true}}})).await;
+                if tools {
+                    // A required capability must fail before any user media.
+                    if let Some(Ok(message)) = ws.next().await {
+                        assert!(message.is_close(), "{message:?}");
+                    }
+                    return;
+                }
+                let mut inputs = Vec::new();
+                for _ in 0..3 {
+                    inputs.push(receive(&mut ws).await);
+                }
+                assert!(
+                    inputs
+                        .iter()
+                        .any(|msg| msg["realtimeInput"]["text"] == "describe the screen")
+                );
+                assert!(
+                    inputs
+                        .iter()
+                        .any(|msg| msg["realtimeInput"]["video"]["mimeType"] == "image/jpeg")
+                );
+                assert!(
+                    inputs
+                        .iter()
+                        .any(|msg| msg["realtimeInput"]["audio"]["mimeType"]
+                            == "audio/pcm;rate=16000")
+                );
+                send(&mut ws, json!({"serverContent":{"modelTurn":{"parts":[audio_part(&[1200,-1200])]},"outputTranscription":{"text":"I see the screen"}}})).await;
+                send(&mut ws, json!({"toolCall":{"functionCalls":[{"name":"click","id":"unexpected","args":{"target":{"x":0.5,"y":0.5}}}]}})).await;
+                // Keep the peer alive until the client rejects the call.
+                if let Some(Ok(message)) = ws.next().await {
+                    assert!(message.is_close(), "{message:?}");
+                }
+            };
+            let client = async {
+                if tools {
+                    assert!(
+                        matches!(events.try_next().await, Err(ModelError::Config(msg)) if msg == "Structured tools unavailable")
+                    );
+                } else {
+                    let mut audio = false;
+                    let mut text = false;
+                    loop {
+                        match events.try_next().await {
+                            Ok(Some(BrainEvent::Audio(samples))) => {
+                                assert_eq!(samples, [1200, -1200]);
+                                audio = true;
+                            }
+                            Ok(Some(BrainEvent::TextDelta(delta))) => {
+                                assert_eq!(delta, "I see the screen");
+                                text = true;
+                            }
+                            Ok(Some(
+                                BrainEvent::EpochStarted { .. } | BrainEvent::FrameDelivery { .. },
+                            )) => {}
+                            Err(ModelError::Protocol(message)) => {
+                                assert_eq!(
+                                    message,
+                                    "Structured tools unavailable for this session"
+                                );
+                                break;
+                            }
+                            other => panic!("unexpected event in {mode:?}: {other:?}"),
+                        }
+                    }
+                    assert!(audio && text);
+                }
+                assert!(events.next().await.is_none());
+            };
+            tokio::time::timeout(Duration::from_secs(5), async {
+                tokio::join!(client, server);
+            })
+            .await
+            .unwrap();
+            drop(tx);
+        }
+    }
+}
+
+#[tokio::test]
+async fn realtime_peer_tool_capability_overrides_protocol_defaults() {
+    use deskdive::{
+        config::{AppConfig, EnvFileStore},
+        models::{Catalog, RoutePlan},
+    };
+    for (declaration, required) in [("", false), ("tools=false", false), ("tools=true", true)] {
+        let listener = bind().await;
+        let app = AppConfig::from_toml_str(&format!(
+            "version=1\n[routing]\nbrain='peer'\n[providers.peer]\nkind='vllm'\nprotocol='openai-realtime'\nmodel='fixture'\nendpoint='ws://{}'\n{declaration}",
+            listener.local_addr().unwrap()
+        )).unwrap();
+        let dir = tempfile::tempdir().unwrap();
+        let models = RoutePlan::resolve(&app, &Catalog::builtin())
+            .unwrap()
+            .bind(&app, &EnvFileStore::new(dir.path().join("keys")), None)
+            .unwrap();
+        let (tx, rx) = unbounded();
+        tx.unbounded_send(BrainInput::Text("status".into()))
+            .unwrap();
+        let mut events = models.brain.open(context(), rx.boxed());
+        let server = async {
+            let mut ws = tokio_tungstenite::accept_async(accept_live_connection(&listener).await)
+                .await
+                .unwrap();
+            send(
+                &mut ws,
+                json!({"type":"session.created","session":{"capabilities":{"tools":false}}}),
+            )
+            .await;
+            let update = receive(&mut ws).await;
+            assert_eq!(update["type"], "session.update");
+            assert!(update["session"].get("tools").is_none());
+            send(&mut ws, json!({"type":"session.updated","session":{}})).await;
+            if required {
+                if let Some(Ok(message)) = ws.next().await {
+                    assert!(message.is_close(), "{message:?}");
+                }
+                return;
+            }
+            assert_eq!(
+                receive(&mut ws).await["item"]["content"][0]["text"],
+                "status"
+            );
+            assert_eq!(receive(&mut ws).await["type"], "response.create");
+            send(
+                &mut ws,
+                json!({"type":"response.created","response":{"id":"turn"}}),
+            )
+            .await;
+            send(
+                &mut ws,
+                json!({"type":"response.output_text.delta","response_id":"turn","delta":"ok"}),
+            )
+            .await;
+            send(
+                &mut ws,
+                json!({"type":"response.done","response":{"id":"turn","status":"completed"}}),
+            )
+            .await;
+        };
+        let client = async {
+            if required {
+                assert!(
+                    matches!(events.try_next().await, Err(ModelError::Config(msg)) if msg == "Structured tools unavailable")
+                );
+            } else {
+                assert!(matches!(
+                    events.try_next().await.unwrap(),
+                    Some(BrainEvent::EpochStarted { .. })
+                ));
+                assert_eq!(
+                    events.try_next().await.unwrap(),
+                    Some(BrainEvent::TextDelta("ok".into()))
+                );
+                assert_eq!(events.try_next().await.unwrap(), Some(BrainEvent::Finished));
+            }
+        };
+        tokio::time::timeout(Duration::from_secs(5), async {
+            tokio::join!(client, server);
+        })
+        .await
+        .unwrap();
+        drop(tx);
+    }
 }
 
 async fn reset_live_upgrade(listener: &TcpListener) {
@@ -1582,6 +1815,7 @@ async fn gemini_live_reports_dns_failure_without_private_details() {
         cache: None,
         timeout_secs: None,
         vision_max_edge: None,
+        ..Default::default()
     };
     let live = brain::build(&profile, Some("live-test")).unwrap();
     let ctx = Ctx {
@@ -1663,7 +1897,7 @@ async fn gemini_samples_30_fps_at_one_jpeg_per_second_without_throttling_audio()
     let live = brain::build(&live_profile(&listener), Some("live-test")).unwrap();
     let (tx, rx) = unbounded();
     let client = tokio::spawn(live.open(context(), rx.boxed()).try_collect::<Vec<_>>());
-    let mut ws = live_server(&listener, true).await;
+    let mut ws = live_server_with_capabilities(&listener, true, json!({"max_fps":1})).await;
     tokio::time::pause();
     // Keep auto-advance inhibited while waiting on loopback WebSocket I/O so
     // paused time advances only on explicit `tokio::time::advance` calls.
@@ -1677,7 +1911,9 @@ async fn gemini_samples_30_fps_at_one_jpeg_per_second_without_throttling_audio()
             let ns = index * 1_000_000_000 / 30 - (index - 1) * 1_000_000_000 / 30;
             tokio::time::advance(Duration::from_nanos(ns)).await;
         }
-        tx.unbounded_send(frame(index, 12, 8)).unwrap();
+        // Zero is reserved for passive observations and cannot be sent as
+        // authoritative Brain evidence.
+        tx.unbounded_send(frame(index + 1, 12, 8)).unwrap();
         if index.is_multiple_of(30) {
             let video = receive(&mut ws).await;
             let video = &video["realtimeInput"]["video"];
@@ -1806,6 +2042,9 @@ async fn live_brain_accepts_one_genuine_interruption_and_rejects_invalid_pcm() {
             json!({"serverContent":{"interrupted":true,"inputTranscription":{"text":"wait"}}}),
         )
         .await;
+        // An interrupted response is stale. Only malformed PCM on the next
+        // eligible response should fail decoding.
+        send(&mut ws, json!({"serverContent":{"turnComplete":true}})).await;
         send(&mut ws,json!({"serverContent":{"modelTurn":{"parts":[{"inlineData":{"mimeType":"audio/pcm;rate=24000","data":"AQ=="}}]}}})).await;
     });
     let mut out = live.open(context(), rx.boxed());
@@ -2124,12 +2363,35 @@ async fn provider_http_errors_suppress_credential_shaped_codes_and_types() {
     let model = brain::build(&profile(&listener, "deepseek-chat"), Some("test")).unwrap();
     for (label, expected) in [
         ("ghp_fixture", "HTTP 400"),
+        ("gho_fixture", "HTTP 400"),
+        ("upstream.gho_fixture", "HTTP 400"),
+        ("ghu_fixture", "HTTP 400"),
+        ("ghs_fixture", "HTTP 400"),
+        ("ghr_fixture", "HTTP 400"),
+        ("rk_live_fixture", "HTTP 400"),
+        ("rk_test_fixture", "HTTP 400"),
+        ("pk_live_fixture", "HTTP 400"),
+        ("pk_test_fixture", "HTTP 400"),
         ("github_pat_fixture", "HTTP 400"),
         ("xoxb-fixture", "HTTP 400"),
+        ("xoxp-fixture", "HTTP 400"),
+        ("xoxa-fixture", "HTTP 400"),
+        ("xoxr-fixture", "HTTP 400"),
+        ("xoxs-fixture", "HTTP 400"),
+        ("glpat-fixture", "HTTP 400"),
+        ("hf_abcdefghijklmnopqrstuvwxyz123456", "HTTP 400"),
+        ("AKIAIOSFODNN7EXAMPLE", "HTTP 400"),
+        ("AKIAIOSFODNN7EXAMPLE.expired", "HTTP 400"),
         ("AIzaFixture", "HTTP 400"),
         ("eyJfixture.payload", "HTTP 400"),
         ("sk-fixture", "HTTP 400"),
         ("invalid_request", "HTTP 400 (invalid_request)"),
+        (
+            "provider.invalid_request",
+            "HTTP 400 (provider.invalid_request)",
+        ),
+        ("AKIA_FOO", "HTTP 400 (AKIA_FOO)"),
+        ("rate_limit_exceeded", "HTTP 400 (rate_limit_exceeded)"),
     ] {
         let serve = async {
             let body = json!({"error":{"code":label,"type":label}});
@@ -2799,12 +3061,13 @@ async fn chat_finishes_one_executed_action_and_replays_the_real_result() {
             if adapter == "anthropic" {
                 let failed = Request::read(&listener).await;
                 let messages = &failed.json()["messages"];
-                assert_eq!(messages.as_array().unwrap().len(), 3);
-                assert_eq!(messages[0]["content"].as_array().unwrap().len(), 1);
+                assert_eq!(messages.as_array().unwrap().len(), 4);
+                assert_eq!(messages[0]["content"], "clear");
                 let blocks = &messages[2]["content"];
                 assert_eq!(blocks[0]["tool_use_id"], "t");
-                assert_eq!(blocks[1]["text"], "discard");
-                assert_eq!(blocks[2]["type"], "image");
+                assert_eq!(blocks.as_array().unwrap().len(), 1);
+                assert_eq!(messages[3]["content"][0]["text"], "discard");
+                assert_eq!(messages[3]["content"][1]["type"], "image");
                 failed
                     .respond_with_status("500 Error", "application/json", "{}")
                     .await;
@@ -2813,17 +3076,14 @@ async fn chat_finishes_one_executed_action_and_replays_the_real_result() {
             let messages = &next.json()["messages"];
             assert_eq!(messages[1]["role"], "assistant");
             let result = if adapter == "anthropic" {
-                assert_eq!(messages.as_array().unwrap().len(), 3);
-                assert_eq!(
-                    messages[0]["content"],
-                    json!([{"type":"text","text":"clear"}])
-                );
+                assert_eq!(messages.as_array().unwrap().len(), 4);
+                assert_eq!(messages[0]["content"], "clear");
                 assert_eq!(messages[2]["role"], "user");
                 let blocks = &messages[2]["content"];
-                assert_eq!(blocks.as_array().unwrap().len(), 2);
+                assert_eq!(blocks.as_array().unwrap().len(), 1);
                 assert_eq!(blocks[0]["type"], "tool_result");
                 assert_eq!(blocks[0]["tool_use_id"], "t");
-                assert_eq!(blocks[1], json!({"type":"text","text":"again"}));
+                assert_eq!(messages[3], json!({"role":"user","content":"again"}));
                 &blocks[0]["content"]
             } else {
                 assert_eq!(messages.as_array().unwrap().len(), 4);
@@ -3182,7 +3442,7 @@ async fn live_sends_the_latest_waiting_frame_on_deadline_and_forgets_interrupted
             event_tx.unbounded_send(event.unwrap()).unwrap();
         }
     });
-    let mut ws = live_server(&listener, true).await;
+    let mut ws = live_server_with_capabilities(&listener, true, json!({"max_fps":1})).await;
     let start = Instant::now();
     let video_width = |message: Value| {
         let data = message["realtimeInput"]["video"]["data"].as_str().unwrap();
@@ -3252,11 +3512,12 @@ async fn anthropic_takeover_preserves_early_result_without_abandoned_merged_prom
         }
         let req = Request::read(&listener).await;
         let messages = &req.json()["messages"];
-        assert_eq!(messages.as_array().unwrap().len(), 3);
+        assert_eq!(messages.as_array().unwrap().len(), 4);
         let blocks = &messages[2]["content"];
-        assert_eq!(blocks.as_array().unwrap().len(), 2);
+        assert_eq!(blocks.as_array().unwrap().len(), 1);
         assert_eq!(blocks[0]["tool_use_id"], "completed");
-        assert_eq!(blocks[1]["text"], "replacement");
+        assert_eq!(messages[3], json!({"role":"user","content":"replacement"}));
+        assert!(!messages.to_string().contains("abandoned"));
         req.respond("application/json", r#"{"type":"message_stop"}"#)
             .await;
     });
@@ -5265,6 +5526,90 @@ async fn http_fold_keeps_each_tool_result_and_visible_answer_in_order() {
 }
 
 #[tokio::test]
+async fn http_fold_retains_distinct_nonconfirmed_verification_dispositions() {
+    use deskdive::{
+        control::{Evidence, ExecutionMode},
+        models::Verdict,
+    };
+    let mut collapsed = Vec::new();
+    for adapter in ["openai-compat", "openai-responses"] {
+        let listener = bind().await;
+        let model = brain::build(&profile(&listener, adapter), None).unwrap();
+        let server = tokio::spawn(async move {
+            let mut folds = Vec::new();
+            for _ in 0..2 {
+                Request::read(&listener)
+                    .await
+                    .reply_with_inspections("looking", &["check"])
+                    .await;
+                Request::read(&listener)
+                    .await
+                    .reply_with_inspections("finished", &[])
+                    .await;
+                let next = Request::read(&listener).await;
+                let body = next.json();
+                let messages = body.get("messages").unwrap_or(&body["input"]);
+                folds.push(messages[0]["content"].clone());
+                next.reply_with_inspections("ok", &[]).await;
+            }
+            folds
+        });
+        for (i, verdict) in [
+            Verdict::Contradicted {
+                reason: "evidence".into(),
+            },
+            Verdict::Uncertain {
+                reason: "evidence".into(),
+            },
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let mut ctx = context();
+            ctx.session_id = format!("verdict-{i}");
+            model
+                .open(
+                    ctx.clone(),
+                    stream::iter([
+                        BrainInput::Text("check".into()),
+                        feedback(
+                            "check",
+                            ResultMsg::Verified(Evidence {
+                                observation_id: 42,
+                                verdict,
+                                elapsed: Duration::ZERO,
+                            }),
+                        ),
+                    ])
+                    .boxed(),
+                )
+                .try_collect::<Vec<_>>()
+                .await
+                .unwrap();
+            // Force a new prompt epoch so only the retained fold represents
+            // the prior outcome.
+            ctx.execution_mode = ExecutionMode::Guide;
+            model
+                .open(
+                    ctx,
+                    stream::iter([BrainInput::Text("continue".into())]).boxed(),
+                )
+                .try_collect::<Vec<_>>()
+                .await
+                .unwrap();
+        }
+        let folds = server.await.unwrap();
+        if folds[0] == folds[1] {
+            collapsed.push((adapter, folds[0].clone()));
+        }
+    }
+    assert!(
+        collapsed.is_empty(),
+        "contradicted and uncertain collapsed into one outcome: {collapsed:?}"
+    );
+}
+
+#[tokio::test]
 async fn http_rotation_keeps_only_records_committed_after_flush_even_during_compaction() {
     use deskdive::{
         config::EpochSnapshot,
@@ -6130,8 +6475,12 @@ async fn brain_still_declaration_and_wire_receipt_are_local_and_metadata_only() 
                     .await;
                 let result = Request::read(&listener).await;
                 let body = result.json();
-                let last = body["messages"].as_array().unwrap().last().unwrap();
-                assert_eq!(last["tool_call_id"], "local-still");
+                let last = body["messages"]
+                    .as_array()
+                    .unwrap()
+                    .iter()
+                    .find(|message| message["tool_call_id"] == "local-still")
+                    .unwrap();
                 assert_eq!(
                     serde_json::from_str::<Value>(last["content"].as_str().unwrap()).unwrap(),
                     json!({"status":"still_exported", "observation_id":2})
@@ -6247,8 +6596,13 @@ async fn live_pointing_dispatches_mark_and_clear_on_static_pixels_only_in_the_cu
     let clear = receive(&mut ws).await;
     assert_ne!(marked, clean);
     assert_eq!(clear, clean);
-    assert_eq!(results.next().await, Some(receipt.clone()));
     assert_eq!(results.next().await, Some(receipt));
+    // A decorated view does not produce a legacy clean delivery ACK.
+    assert!(
+        tokio::time::timeout(Duration::from_millis(20), results.next())
+            .await
+            .is_err()
+    );
     assert_eq!(original.get_pixel(40, 30).0, [229, 229, 229, 255]);
     client.abort();
 }

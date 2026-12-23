@@ -294,3 +294,21 @@ pub(in crate::models) fn usage(total: &mut Value) {
             .saturating_add(created)
     );
 }
+
+#[tokio::test]
+async fn replay_preserves_signed_thinking_and_the_tool_breakpoint() {
+    let thinking = json!({"type":"thinking","thinking":"reason","signature":"sig"});
+    let body = crate::models::exchange::bounded::tests::two_frames(
+        "anthropic",
+        &[
+            json!({"type":"content_block_start","index":0,"content_block":thinking}),
+            json!({"type":"message_stop"}),
+        ],
+    )
+    .await;
+    let tools = body["tools"].as_array().unwrap();
+    assert_eq!(tools.last().unwrap()["cache_control"]["type"], "ephemeral");
+    assert_eq!(body["messages"][0]["content"], "first");
+    assert_eq!(body["messages"][1]["content"][0], thinking);
+    assert_eq!(body["messages"][2]["content"][1]["type"], "image");
+}

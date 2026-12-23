@@ -16,12 +16,20 @@ pub enum TapSource {
     Playback24k,
 }
 
-#[derive(Debug)]
 pub struct AudioTapFrame {
     pub source: TapSource,
     pub timestamp_ns: u64,
     pub samples: Vec<i16>,
     _slot: Option<Slot>,
+}
+
+impl std::fmt::Debug for AudioTapFrame {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("AudioTapFrame")
+            .field("source", &self.source)
+            .field("samples", &self.samples.len())
+            .finish_non_exhaustive()
+    }
 }
 
 impl Clone for AudioTapFrame {

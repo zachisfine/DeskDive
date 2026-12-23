@@ -471,10 +471,13 @@ impl LinuxRecorder {
                     })
                 })?;
                 let has_audio = sound.is_some_and(|audio| {
-                    audio.mux(&binary, &path).inspect_err(|error| {
-                        tracing::warn!(%error, "FFmpeg audio mux failed, keeping video-only recording");
-                        status.send_modify(|s| s.has_audio = false);
-                    }).is_ok()
+                    audio
+                        .mux(&binary, &path)
+                        .inspect_err(|error| {
+                            tracing::warn!(kind = ?error.code, "audio_mux_failed");
+                            status.send_modify(|s| s.has_audio = false);
+                        })
+                        .is_ok()
                 });
                 Ok(RecordingOutcome {
                     file: path,

@@ -32,7 +32,12 @@ pub(super) async fn capture(
         },
         move |next| {
             *state.lock().unwrap_or_else(|e| e.into_inner()) = next.clone();
-            tracing::info!(state = ?next, "WASAPI microphone state changed");
+            let (state, attempt) = match next {
+                VoiceDeviceState::Healthy => ("healthy", None),
+                VoiceDeviceState::Recovering { attempt } => ("recovering", Some(attempt)),
+                VoiceDeviceState::Degraded { .. } => ("degraded", None),
+            };
+            tracing::info!(state, attempt, "microphone_state_changed");
         },
     )
     .await;

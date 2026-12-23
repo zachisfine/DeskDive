@@ -169,6 +169,7 @@ fn nonblank(text: &str) -> Result<(), ControlError> {
 
 fn check_target(field: &str, target: &Target) -> Result<(), ControlError> {
     match target {
+        Target::Node(_) => Ok(()),
         Target::Point(p) => point(&format!("{field}.point"), *p),
         Target::Query(query) => require(
             !query.trim().is_empty(),

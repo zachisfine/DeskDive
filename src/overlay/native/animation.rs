@@ -395,6 +395,44 @@ pub(super) struct Canvas {
 }
 
 impl Canvas {
+    #[cfg(any(windows, test))]
+    pub(super) fn recording_pixels(&self) -> &Pixmap {
+        if self.cues.pointing.is_some() {
+            &self.base
+        } else {
+            &self.pixels
+        }
+    }
+
+    pub(super) fn annotation_hit(
+        &self,
+        passive: Option<&Pixmap>,
+        scene: &Scene,
+        workspace: Rect,
+        (x, y): Point,
+    ) -> bool {
+        // The existing static canvas contains the exact label and arrow ink,
+        // before any transient cues. A Pill shadow has at most 56 alpha.
+        let ink = passive.unwrap_or(&self.base);
+        if workspace.contains(x, y)
+            && ink
+                .pixel(x.abs_diff(workspace.x), y.abs_diff(workspace.y))
+                .is_some_and(|pixel| pixel.alpha() > 56)
+        {
+            return true;
+        }
+        // The interior of a hollow target is also a hit.
+        scene.shapes.iter().any(|shape| match shape {
+            OverlayShape::Box { bounds } => bounds.contains(x, y),
+            OverlayShape::Circle { center, radius_px } => {
+                center.to_pixel(scene.bounds).is_ok_and(|(cx, cy)| {
+                    f64::from(x.abs_diff(cx)).hypot(f64::from(y.abs_diff(cy))) <= *radius_px
+                })
+            }
+            _ => false,
+        })
+    }
+
     pub(super) fn new(base: Pixmap) -> Self {
         Self {
             pixels: base.clone(),

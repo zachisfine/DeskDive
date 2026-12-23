@@ -29,6 +29,9 @@ pub fn with_standalone_trace(brain: Arc<dyn Brain>) -> Arc<dyn Brain> {
 struct TracedBrain(Arc<dyn Brain>);
 
 impl Brain for TracedBrain {
+    fn check_memory_reload(&self) -> Result<(), crate::models::ModelError> {
+        self.0.check_memory_reload()
+    }
     fn supports_pointing(&self) -> bool {
         self.0.supports_pointing()
     }

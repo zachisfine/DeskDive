@@ -66,6 +66,13 @@ jobs:
       - name: Build release binary
         run: cargo build --release --locked --target ${{ matrix.target }} ${{ matrix.features }}
 
+      - name: Verify unpacked binary size (<= 21 MiB)
+        run: |
+          BIN="target/${{ matrix.target }}/release/${{ matrix.bin }}"
+          BYTES=$(wc -c < "$BIN" | tr -d '[:space:]')
+          echo "Unpacked ${{ matrix.target }} binary: ${BYTES} B (limit 22020096 B)"
+          test "$BYTES" -le 22020096
+
       - name: Package Unix archive
         run: |
           mkdir -p dist
@@ -98,6 +105,13 @@ jobs:
       # No build cache on the Windows signing job for clean reproducible origin-verified builds.
       - name: Build release binary
         run: cargo build --release --locked --target x86_64-pc-windows-msvc
+
+      - name: Verify unpacked binary size (<= 21 MiB)
+        shell: pwsh
+        run: |
+          $bytes = (Get-Item "target/x86_64-pc-windows-msvc/release/deskdive.exe").Length
+          Write-Host "Unpacked x86_64-pc-windows-msvc binary: $bytes B (limit 22020096 B)"
+          if ($bytes -gt 22020096) { exit 1 }
 
       - name: Verify embedded Windows PE version metadata
         id: version
@@ -167,6 +181,13 @@ jobs:
           } elseif ($sig.Status -notin @("Valid", "UnknownError")) {
             throw "Expected Valid or UnknownError signature for test-signing, got $($sig.Status)"
           }
+
+      - name: Verify signed binary size (<= 21 MiB)
+        shell: pwsh
+        run: |
+          $bytes = (Get-Item "signed/deskdive.exe").Length
+          Write-Host "Signed x86_64-pc-windows-msvc binary: $bytes B (limit 22020096 B)"
+          if ($bytes -gt 22020096) { exit 1 }
 
       - name: Package signed Windows archive
         shell: pwsh

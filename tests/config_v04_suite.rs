@@ -50,6 +50,284 @@ width = 7
 height = 8
 "#;
 
+const V05_SETTINGS: &str = r#"# v1 settings
+version = 1
+
+[privacy]
+excluded_apps = ['com.example.vault', 'org.example.private'] # private applications
+
+[policy]
+require_verified_non_protected_entry = true
+allowed_apps = ['org.example.editor']
+allowed_url_hosts = ['example.test']
+
+[policy.external]
+program = 'policy-helper' # explicit program
+args = ['--stdio', 'argument with spaces']
+
+[session_events]
+enabled = true # local stream
+
+[companion]
+enabled = true
+allow_prompts = true
+voice_gate = true
+allow_pointer_hint = true # opt in
+
+[surface]
+source = 'external'
+
+[surface.external]
+program = 'surface-helper'
+args = ['--stdio'] # adapter arguments
+allow_control = true
+allow_text = true
+
+[control]
+max_hold_ms = 1000 # bounded hold
+monitor_id = 'capture-display'
+pacing = 'fast' # operator preference
+
+[frame_tap]
+enabled = true
+max_fps = 30 # frame rate ceiling
+
+[voice_output]
+enabled = true
+endpoint = 'http://127.0.0.1:8080/v1/audio/speech'
+model = 'fixture'
+voice = 'default'
+sample_rate = 24000 # PCM sample rate
+
+[ui]
+hud_monitor = 'hud-display' # independent HUD
+locale = 'en' # operator language
+"#;
+
+#[test]
+fn v05_extensions_default_off_and_unversioned_sections_select_v1() {
+    use deskdive::config::SurfaceSource;
+
+    for app in [
+        AppConfig::default(),
+        AppConfig::from_toml_str("version = 1").unwrap(),
+        AppConfig::from_toml_str(LEGACY).unwrap(),
+    ] {
+        assert!(app.privacy.excluded_apps.is_empty());
+        assert_eq!(app.policy, Default::default());
+        assert!(!app.session_events.enabled);
+        assert_eq!(app.companion, Default::default());
+        assert_eq!(app.surface.source, SurfaceSource::Native);
+        assert!(app.surface.external.is_none());
+        assert_eq!(app.control.max_hold_ms, 250);
+        assert!(!app.frame_tap.enabled);
+        assert_eq!(app.frame_tap.max_fps, 15);
+        assert_eq!(app.voice_output, Default::default());
+        assert_eq!(app.ui.hud_monitor, None);
+
+        let saved = toml::to_string(&app).unwrap();
+        let parsed: toml::Value = toml::from_str(&saved).unwrap();
+        for section in [
+            "privacy",
+            "policy",
+            "session_events",
+            "companion",
+            "surface",
+            "frame_tap",
+            "voice_output",
+        ] {
+            assert!(parsed.get(section).is_none(), "{section}");
+        }
+        assert!(parsed["control"].get("max_hold_ms").is_none());
+        assert!(parsed["ui"].get("hud_monitor").is_none());
+        assert_eq!(AppConfig::from_toml_str(&saved).unwrap(), app);
+    }
+
+    for section in [
+        "privacy",
+        "policy",
+        "session_events",
+        "companion",
+        "surface",
+        "frame_tap",
+        "voice_output",
+    ] {
+        let source = format!("[{section}]\n");
+        assert_eq!(
+            AppConfig::from_toml_str(&source).unwrap(),
+            AppConfig::default()
+        );
+        assert!(RoutingConfig::from_toml_str(&source).is_ok(), "{section}");
+    }
+
+    let app = AppConfig::from_toml_str(
+        "[surface]\nsource = 'external'\n[surface.external]\nprogram = 'adapter'\n",
+    )
+    .unwrap();
+    let external = app.surface.external.unwrap();
+    assert!(!external.allow_control && !external.allow_text);
+    assert!(external.args.is_empty());
+}
+
+#[test]
+fn v05_settings_round_trip_and_reach_control_config() {
+    use deskdive::{config::SurfaceSource, control::ControlConfig};
+
+    let app = AppConfig::from_toml_str(V05_SETTINGS).unwrap();
+    assert_eq!(app.version, Some(1));
+    assert_eq!(
+        app.privacy.excluded_apps,
+        ["com.example.vault", "org.example.private"]
+    );
+    assert!(app.policy.require_verified_non_protected_entry);
+    assert_eq!(app.policy.allowed_apps, ["org.example.editor"]);
+    assert_eq!(app.policy.allowed_url_hosts, ["example.test"]);
+    let policy = app.policy.external.as_ref().unwrap();
+    assert_eq!(policy.program, "policy-helper");
+    assert_eq!(policy.args, ["--stdio", "argument with spaces"]);
+    assert!(app.session_events.enabled);
+    assert!(app.companion.enabled);
+    assert!(app.companion.allow_prompts);
+    assert!(app.companion.voice_gate);
+    assert!(app.companion.allow_pointer_hint);
+    assert_eq!(app.surface.source, SurfaceSource::External);
+    let surface = app.surface.external.as_ref().unwrap();
+    assert_eq!(surface.program, "surface-helper");
+    assert_eq!(surface.args, ["--stdio"]);
+    assert!(surface.allow_control && surface.allow_text);
+    assert_eq!(app.control.max_hold_ms, 1000);
+    assert_eq!(app.control.monitor_id.as_deref(), Some("capture-display"));
+    assert!(app.frame_tap.enabled);
+    assert_eq!(app.frame_tap.max_fps, 30);
+    assert!(app.voice_output.enabled);
+    assert_eq!(
+        app.voice_output.endpoint.as_deref(),
+        Some("http://127.0.0.1:8080/v1/audio/speech")
+    );
+    assert_eq!(app.voice_output.model.as_deref(), Some("fixture"));
+    assert_eq!(app.voice_output.voice.as_deref(), Some("default"));
+    assert_eq!(app.voice_output.sample_rate, Some(24000));
+    assert_eq!(app.ui.hud_monitor.as_deref(), Some("hud-display"));
+
+    let saved = toml::to_string(&app).unwrap();
+    assert_eq!(AppConfig::from_toml_str(&saved).unwrap(), app);
+    assert_eq!(
+        AppConfig::from_toml_str(&V05_SETTINGS.replace("version = 1\n", "")).unwrap(),
+        app
+    );
+    let control = ControlConfig::from(&app);
+    assert_eq!(control.privacy, app.privacy);
+    assert_eq!(control.policy, app.policy);
+    assert_eq!(control.session_events, app.session_events);
+    assert_eq!(control.companion, app.companion);
+    assert_eq!(control.surface, app.surface);
+    assert_eq!(control.max_hold_ms, app.control.max_hold_ms);
+    assert_eq!(control.frame_tap, app.frame_tap);
+    assert_eq!(control.capture.monitor_id, app.control.monitor_id);
+}
+
+#[test]
+fn v05_settings_reject_unknown_fields_and_invalid_values() {
+    for section in [
+        "privacy",
+        "policy",
+        "policy.external",
+        "session_events",
+        "companion",
+        "surface",
+        "surface.external",
+        "control",
+        "frame_tap",
+        "voice_output",
+        "ui",
+    ] {
+        let mut source = format!("version = 1\n[{section}]\nunknown_field = true\n");
+        if section.ends_with(".external") {
+            source.push_str("program = 'helper'\n");
+        }
+        assert!(
+            matches!(
+                AppConfig::from_toml_str(&source),
+                Err(ModelError::Config(_))
+            ),
+            "{section}"
+        );
+        assert!(RoutingConfig::from_toml_str(&source).is_err(), "{section}");
+    }
+    for invalid in [
+        "[privcy]",
+        "[privacy]\nexcluded_apps = 'private'",
+        "[privacy]\nexcluded_apps = [' ']",
+        "[policy]\nallowed_apps = ['']",
+        "[policy]\nallowed_url_hosts = [1]",
+        "[policy.external]\nargs = ['--stdio']",
+        "[policy.external]\nprogram = ' '",
+        "[session_events]\nenabled = 'true'",
+        "[companion]\nvoice_gate = 1",
+        "[surface]\nsource = 'external'",
+        "[surface]\nsource = 'unknown'",
+        "[surface.external]\nargs = []",
+        "[surface.external]\nprogram = 'adapter'\nallow_control = 'true'",
+        "[control]\nmax_hold_ms = 0",
+        "[control]\nmax_hold_ms = 1001",
+        "[frame_tap]\nmax_fps = 0",
+        "[frame_tap]\nmax_fps = 31",
+        "[voice_output]\nenabled = true",
+        "[voice_output]\nendpoint = 'file:///tmp/voice'",
+        "[voice_output]\nsample_rate = 0",
+        "[ui]\nhud_monitor = ''",
+    ] {
+        let source = format!("version = 1\n{invalid}\n");
+        assert!(
+            matches!(
+                AppConfig::from_toml_str(&source),
+                Err(ModelError::Config(_))
+            ),
+            "{invalid}"
+        );
+    }
+    let mut app = AppConfig::from_toml_str(V05_SETTINGS).unwrap();
+    app.control.max_hold_ms = 1;
+    app.frame_tap.max_fps = 1;
+    assert_eq!(
+        AppConfig::from_toml_str(&toml::to_string(&app).unwrap()).unwrap(),
+        app
+    );
+    app.control.max_hold_ms = 1001;
+    assert!(toml::to_string(&app).is_err());
+    app.control.max_hold_ms = 250;
+    app.privacy.excluded_apps.push(String::new());
+    assert!(toml::to_string(&app).is_err());
+}
+
+#[test]
+fn runtime_edits_preserve_all_v05_sections_and_comments() {
+    use deskdive::{control::ActionPacing, i18n::Locale};
+
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("config.toml");
+    fs::write(&path, V05_SETTINGS).unwrap();
+    let mut expected = AppConfig::from_file(&path).unwrap();
+    let patch = RuntimeSettingsPatch {
+        pacing: Some(ActionPacing::Calm),
+        locale: Some(Locale::De),
+        ..Default::default()
+    };
+    save_runtime_settings_patch(&path, &patch).unwrap();
+    expected.control.pacing = ActionPacing::Calm;
+    expected.ui.locale = Some("de".into());
+    assert_eq!(AppConfig::from_file(&path).unwrap(), expected);
+    let edited = V05_SETTINGS
+        .replace("pacing = 'fast'", "pacing = \"calm\"")
+        .replace("locale = 'en'", "locale = \"de\"");
+    assert_eq!(fs::read_to_string(&path).unwrap(), edited);
+
+    let invalid = edited.replace("max_hold_ms = 1000", "max_hold_ms = 1001");
+    fs::write(&path, &invalid).unwrap();
+    assert!(save_runtime_settings_patch(&path, &patch).is_err());
+    assert_eq!(fs::read_to_string(&path).unwrap(), invalid);
+}
+
 #[test]
 fn v1_settings_without_routing_use_all_five_defaults() {
     for source in [
@@ -689,6 +967,64 @@ fn reject_bad_references_and_never_serialize_literals() {
 }
 
 #[test]
+fn credentials_use_native_file_access() {
+    let source = include_str!("../src/config/credentials.rs").to_ascii_lowercase();
+    assert!(!source.contains("powershell"));
+}
+
+#[cfg(unix)]
+#[test]
+fn credentials_reject_links_and_public_files_without_replacing_them() {
+    use std::os::unix::fs::{MetadataExt, PermissionsExt, symlink};
+
+    let root = tempfile::tempdir().unwrap();
+    let dir = root.path().join("config");
+    let store = EnvFileStore::new(dir.join("env"));
+    let secret = SecretValue::new("original");
+    store.store("account", &secret).unwrap();
+    assert_eq!(dir.metadata().unwrap().mode() & 0o777, 0o700);
+    assert_eq!(store.path.metadata().unwrap().mode() & 0o777, 0o600);
+    let original = fs::read(&store.path).unwrap();
+    let reject = |store: &EnvFileStore| {
+        assert!(store.lookup("account").is_err());
+        assert!(store.names().is_err());
+        assert!(store.store("account", &SecretValue::new("other")).is_err());
+        assert!(store.remove("account").is_err());
+    };
+
+    let alias = root.path().join("alias");
+    symlink(&dir, &alias).unwrap();
+    reject(&EnvFileStore::new(alias.join("env")));
+    let link = dir.join("link");
+    let missing = dir.join("missing");
+    for target in [&store.path, &missing] {
+        symlink(target, &link).unwrap();
+        reject(&EnvFileStore::new(&link));
+        assert_eq!(fs::read_link(&link).unwrap(), *target);
+        fs::remove_file(&link).unwrap();
+    }
+    assert!(!missing.exists());
+    fs::hard_link(&store.path, &link).unwrap();
+    reject(&store);
+    fs::remove_file(link).unwrap();
+    fs::set_permissions(&store.path, fs::Permissions::from_mode(0o644)).unwrap();
+    reject(&store);
+    assert_eq!(fs::read(&store.path).unwrap(), original);
+}
+
+#[cfg(unix)]
+#[test]
+fn credentials_reject_a_symlinked_lock_before_writing() {
+    let root = tempfile::tempdir().unwrap();
+    let store = EnvFileStore::new(root.path().join("env"));
+    let target = root.path().join("other");
+    std::os::unix::fs::symlink(&target, root.path().join("env.lock")).unwrap();
+    assert!(store.store("account", &SecretValue::new("secret")).is_err());
+    assert!(!target.exists());
+    assert!(!store.path.exists());
+}
+
+#[test]
 fn credentials_precedence_redaction_and_atomic_concurrent_updates() {
     let temp = tempfile::tempdir().unwrap();
     let store = EnvFileStore::new(temp.path().join("config/env"));
@@ -964,6 +1300,7 @@ fn env_lookup_permissions_is_v1_decide_and_gemini_probe_url() {
         cache: None,
         timeout_secs: None,
         vision_max_edge: None,
+        ..Default::default()
     };
     assert!(gemini.probe_url().unwrap().path().ends_with(
         "/ws/google.ai.generativelanguage.v1beta.GenerativeService.BidiGenerateContent"

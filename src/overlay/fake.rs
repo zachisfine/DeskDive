@@ -37,6 +37,8 @@ impl Overlay for NoopOverlay {
 #[derive(Default)]
 struct State {
     scene: Option<Scene>,
+    annotations: Option<Arc<AnnotationLayer>>,
+    pointing: Option<(i32, i32)>,
     presentation: HudPresentation,
     notice: Option<crate::i18n::MsgKey>,
     hides: usize,
@@ -88,8 +90,27 @@ impl FakeOverlay {
         self.state.lock().unwrap().presentation.clone()
     }
 
-    fn show(&self, scene: Scene, context: HudContext, live: bool) {
+    fn show(&self, mut scene: Scene, context: HudContext, live: bool) {
         let mut state = self.state.lock().unwrap();
+        if let Some(layer) = &context.annotations {
+            scene.apply_layer(layer);
+        }
+        let display = context
+            .pointer_hint
+            .as_ref()
+            .map_or("", |hint| hint.display_id.as_str());
+        state.pointing = context
+            .pointing_ring(
+                display,
+                scene.bounds,
+                context.source_topology().unwrap_or_default(),
+            )
+            .filter(|_| scene.pill == PillState::Running)
+            .and_then(|point| point.to_pixel(scene.bounds).ok());
+        // Off-screen previews may draw the badge, but cannot attest visibility
+        // to a live subscriber through Overlay::set_frame_tap.
+        state.chrome.sharing = context.sharing() && context.allows_sharing(&scene.pill);
+        state.annotations = context.annotations;
         state.live = live;
         state.chrome.invalidate();
         if state
@@ -266,6 +287,7 @@ impl FakeOverlay {
             options,
             chrome,
             scene: Some(scene),
+            pointing,
             presentation,
             notice,
             live,
@@ -291,7 +313,20 @@ impl FakeOverlay {
             *notice,
         );
         chrome.configure(&scene.pill, presentation, *live, options, &mut layout);
-        let canvas = renderer.annotations(scene, scene.bounds, presentation, layout.scale)?;
+        let mut canvas = renderer.annotations(scene, scene.bounds, presentation, layout.scale)?;
+        if pointing.is_some()
+            && !(chrome.model.recording.is_active() && chrome.model.recording.include_hud)
+        {
+            renderer.cues(
+                &mut canvas,
+                &native::Cues {
+                    pointing: *pointing,
+                    ..Default::default()
+                },
+                scene.bounds,
+                &layout,
+            );
+        }
         layout.muted = chrome.model.settings.muted;
         let pill = if chrome.compact {
             chrome.draw(
@@ -315,6 +350,16 @@ impl FakeOverlay {
 }
 
 impl Overlay for FakeOverlay {
+    fn set_frame_tap(&self, state: FrameTapState) -> BoxFuture<'_, ResultOf<()>> {
+        Box::pin(async move {
+            if state == FrameTapState::Sharing {
+                return Err(OverlayError::sharing_unavailable());
+            }
+            self.state.lock().unwrap().chrome.sharing = false;
+            Ok(())
+        })
+    }
+
     fn set_locale(&self, v: crate::i18n::Locale) {
         let mut s = self.state.lock().unwrap();
         s.options.locale = v;
@@ -455,6 +500,13 @@ impl Overlay for FakeOverlay {
             self.slot.dismiss(None);
             Ok(())
         })
+    }
+
+    fn finish_hud(&self, scene: Scene, mut context: HudContext) -> BoxFuture<'_, ResultOf<()>> {
+        if context.annotations.is_none() && scene.shapes.is_empty() {
+            context.annotations = self.state.lock().unwrap().annotations.clone();
+        }
+        self.present_hud(scene, context)
     }
 
     fn events(&self) -> BoxStream<'static, Result<OverlayEvent, OverlayError>> {

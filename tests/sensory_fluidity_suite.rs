@@ -6,6 +6,7 @@ pub mod support;
 #[path = "fixtures/xvfb.rs"]
 mod xvfb;
 
+use deskdive::session_events::{SessionEventStream, SessionFact};
 use deskdive::{control::*, desktop::*, models::*, overlay::*, ui_copy::ERR_DRIFT_CANCELLED};
 use fixture::ws;
 use futures::{FutureExt, StreamExt, TryStreamExt, future::pending, poll, stream};
@@ -1905,6 +1906,223 @@ async fn physical_escape_during_calm_dwell_through_owner_stops_before_first_pres
 }
 
 #[tokio::test(start_paused = true)]
+async fn popup_during_discrete_glide_or_hover_prevents_the_first_button_down() {
+    for during_hover in [false, true] {
+        let display = monitor(-300, 100);
+        let desktop = Arc::new(FakeDesktop::with_monitors(vec![display.clone()]).unwrap());
+        let window = WindowInfo {
+            id: "editor".into(),
+            title: "Draft".into(),
+            app: Some("Editor".into()),
+            bounds: Some(display.bounds),
+            editable: None,
+        };
+        desktop.set_active_window(Some(window.clone()));
+        let io = Arc::new(Harness::default());
+        let mut cfg = ControlConfig {
+            pacing: ActionPacing::Calm,
+            ..support::config()
+        };
+        cfg.session_events.enabled = true;
+        let control = start_control(
+            cfg,
+            desktop.clone(),
+            io.clone(),
+            None,
+            ModelBundle {
+                brain: io.clone(),
+                speech: io.clone(),
+                motor: io.clone(),
+                verify: io.clone(),
+                decider: Arc::new(NoopDecider),
+                capabilities: io.capabilities,
+            },
+        )
+        .await
+        .unwrap();
+        let mut events = desktop.events();
+        let mut task = Box::pin(submit(
+            &control,
+            Action::Click {
+                target: Target::Point(END),
+                button: MouseButton::Left,
+                count: 1,
+            },
+        ));
+        let mut distance = 0.;
+        loop {
+            tokio::select! {
+                result = &mut task => panic!("click settled before popup: {result:?}"),
+                event = events.next() => {
+                    let InputKind::Motion { dx, .. } = event.unwrap().unwrap().kind else {
+                        panic!("input before the popup")
+                    };
+                    distance += dx;
+                    if !during_hover || distance == 99. { break; }
+                }
+            }
+        }
+        if during_hover {
+            advance(Duration::from_millis(150)).await;
+            assert!(events.next().now_or_never().is_none());
+        } else {
+            assert!(distance < 99.);
+        }
+        // The raster and cursor position do not reveal the popup. Live window
+        // identity changes after admission and before the driver's press edge.
+        desktop.set_active_window(Some(WindowInfo {
+            id: "popup".into(),
+            ..window
+        }));
+        let result = timeout(Duration::from_secs(2), task)
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(matches!(result, ResultMsg::Failed(reason) if reason == "stale_target"));
+        while let Some(Some(event)) = events.next().now_or_never() {
+            assert!(matches!(event.unwrap().kind, InputKind::Motion { .. }));
+        }
+        assert!(desktop.held_buttons().is_empty());
+        assert!(desktop.recorded().is_empty());
+        assert!(io.checks.lock().unwrap().is_empty());
+        assert!(control.session_events().await.unwrap().read_after(0).iter().any(|event| matches!(
+            event.fact, SessionFact::ActuationSettled {
+                dispatch: DispatchDisposition::NotDispatched,
+                reason: Some(RefusalCode::StaleTarget), evidence, held_inputs, ..
+            } if evidence.dispatched_against.is_none() && held_inputs == (&HeldInputs::default()).into()
+        )));
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn sampled_press_preflights_the_intended_anchor_without_probing_motion_ticks() {
+    let io = harness(vec![samples(vec![
+        row(0, 0.2, false),
+        row(10, 0.4, false),
+        row(20, 0.7, true),
+        row(40, 0.7, false),
+    ])]);
+    io.preflight.lock().unwrap().push_back(CheckResult::Changed);
+    let mut cfg = support::config();
+    cfg.session_events.enabled = true;
+    let control = io.start_with_config(cfg).await;
+    let result = submit(&control, clicks(1)).await.unwrap();
+    assert!(matches!(result, ResultMsg::Failed(reason) if reason == "stale_target"));
+    let expected_anchor = row(20, 0.7, true)
+        .state
+        .point
+        .to_pixel(Rect {
+            x: -20,
+            y: 10,
+            width: 640,
+            height: 480,
+        })
+        .unwrap();
+    assert_eq!(*io.probes.lock().unwrap(), [Some(expected_anchor)]);
+    {
+        let applied = io.applied.lock().unwrap();
+        assert!(matches!(
+            applied.as_slice(),
+            [
+                (_, Primitive::Move { .. }),
+                (_, Primitive::Move { .. }),
+                (_, Primitive::Move { .. })
+            ]
+        ));
+        assert_eq!(
+            applied.last().unwrap().1,
+            Primitive::Move {
+                point: row(20, 0.7, true).state.point
+            }
+        );
+    }
+    assert!(io.trace.lock().unwrap().contains(&"release"));
+    assert!(control.session_events().await.unwrap().read_after(0).iter().any(|event| matches!(
+        event.fact, SessionFact::ActuationSettled {
+            dispatch: DispatchDisposition::Partial,
+            reason: Some(RefusalCode::StaleTarget), evidence, held_inputs, ..
+        } if evidence.dispatched_against.is_some() && held_inputs == (&HeldInputs::default()).into()
+    )));
+}
+
+#[tokio::test(start_paused = true)]
+async fn physical_takeover_releases_a_drag_within_bound_while_the_motor_is_stalled() {
+    let first_gate = Arc::new(Notify::new());
+    first_gate.notify_one();
+    let second_gate = Arc::new(Notify::new());
+    let motor = Arc::new(NotifyMotor {
+        gate: first_gate,
+        second_burst_gate: Some(second_gate.clone()),
+        rows: vec![row(0, 0.2, true)],
+        second_rows: vec![row(20, 0.7, false)],
+        on_second_burst_yield_delay_ms: None,
+    });
+    let (control, desktop) = sampled_owner(motor).await;
+    let bound = desktop
+        .capabilities()
+        .intervention
+        .unwrap()
+        .relinquishment_bound;
+    let mut events = desktop.events();
+    let mut task = Box::pin(submit(
+        &control,
+        Action::Drag {
+            from: query(),
+            to: query(),
+        },
+    ));
+    loop {
+        tokio::select! {
+            result = &mut task => panic!("drag settled before takeover: {result:?}"),
+            event = events.next() => {
+                if matches!(event.unwrap().unwrap().kind, InputKind::Button { pressed: true, .. }) { break; }
+            }
+        }
+    }
+    // The second Motor burst remains blocked, with the first button still down.
+    advance(Duration::from_millis(5)).await;
+    assert_eq!(desktop.held_buttons(), [MouseButton::Left]);
+    let before = control.status().await.unwrap();
+    desktop.inject_physical(InputKind::Motion { dx: 14., dy: 0. });
+    let t0 = events.next().await.unwrap().unwrap();
+    assert_eq!(t0.source, InputSource::Physical);
+    let t2 = timeout(bound, async {
+        loop {
+            let event = events.next().await.unwrap().unwrap();
+            if matches!(event.kind, InputKind::Button { pressed: false, .. }) {
+                assert_eq!(event.source, InputSource::Synthetic);
+                break event.at;
+            }
+        }
+    })
+    .await
+    .unwrap();
+    eprintln!(
+        "stalled Motor release t2 - t0 = {:?} (virtual clock)",
+        t2 - t0.at
+    );
+    assert!(
+        t2 - t0.at <= bound,
+        "relinquishment {:?} > {bound:?}",
+        t2 - t0.at
+    );
+    assert!(matches!(
+        task.await,
+        Err(ControlError::Blocked(SessionState::Paused))
+    ));
+    let paused = control.status().await.unwrap();
+    assert_eq!(paused.pause_cause, Some(PauseCause::PhysicalTakeover));
+    assert!(paused.execution_epoch > before.execution_epoch);
+    assert_eq!(paused.grant_owner, None);
+    assert_button_sequence(&desktop, &[LEFT_DOWN]);
+    let stopped = desktop.recorded();
+    second_gate.notify_one();
+    advance(Duration::from_millis(200)).await;
+    assert_eq!(desktop.recorded(), stopped);
+    assert!(events.next().now_or_never().is_none());
+}
+
+#[tokio::test(start_paused = true)]
 async fn sampled_click_uses_the_motor_clock_through_the_desktop_driver() {
     let io = harness(vec![samples(vec![row(0, 0.9, true), row(40, 0.9, false)])]);
     let desktop = Arc::new(FakeDesktop::with_monitors(vec![monitor(0, 800)]).unwrap());
@@ -1968,6 +2186,156 @@ async fn continuous_release_accepts_120_ms_drift_and_rejects_121_even_in_calm() 
             );
         }
     }
+}
+
+#[cfg(target_os = "linux")]
+#[tokio::test]
+async fn native_app_exclusion_precedes_roi_and_suppresses_off_source_focus_metadata()
+-> Result<(), Box<dyn std::error::Error>> {
+    use x11rb::{
+        connection::Connection,
+        protocol::xproto::{
+            AtomEnum, ConfigureWindowAux, ConnectionExt as _, CreateWindowAux, InputFocus,
+            PropMode, WindowClass,
+        },
+        wrapper::ConnectionExt as _,
+    };
+    const CHILD: &str = "DESKDIVE_XVFB_PRIVACY_CHILD";
+    if std::env::var_os(CHILD).is_none() {
+        let (_display_lock, mut xvfb) = xvfb::command("184")?;
+        let status = xvfb
+            .args(["-s", "-screen 0 800x600x24"])
+            .arg(std::env::current_exe()?)
+            .args([
+                "--exact",
+                "native_app_exclusion_precedes_roi_and_suppresses_off_source_focus_metadata",
+                "--nocapture",
+            ])
+            .env(CHILD, "1")
+            .status();
+        if matches!(&status, Err(e) if e.kind() == std::io::ErrorKind::NotFound) {
+            eprintln!("Skipping native app exclusion test because xvfb-run is unavailable.");
+            return Ok(());
+        }
+        assert!(status?.success());
+        return Ok(());
+    }
+
+    let (conn, screen) = x11rb::connect(None)?;
+    let root = conn.setup().roots[screen].root;
+    let window = |x, y, class: &[u8], title: &[u8]| -> Result<u32, Box<dyn std::error::Error>> {
+        let id = conn.generate_id()?;
+        conn.create_window(
+            0,
+            id,
+            root,
+            x,
+            y,
+            100,
+            100,
+            0,
+            WindowClass::INPUT_OUTPUT,
+            0,
+            &CreateWindowAux::new(),
+        )?
+        .check()?;
+        conn.change_property8(
+            PropMode::REPLACE,
+            id,
+            AtomEnum::WM_CLASS,
+            AtomEnum::STRING,
+            class,
+        )?
+        .check()?;
+        conn.change_property8(
+            PropMode::REPLACE,
+            id,
+            AtomEnum::WM_NAME,
+            AtomEnum::STRING,
+            title,
+        )?
+        .check()?;
+        conn.map_window(id)?.check()?;
+        Ok(id)
+    };
+    let editor = window(0, 0, b"editor\0Editor\0", b"Public Draft")?;
+    let private = window(400, 400, b"vault\0Private\0", b"Private Draft")?;
+    let list = conn.intern_atom(false, b"_NET_CLIENT_LIST")?.reply()?.atom;
+    conn.change_property32(
+        PropMode::REPLACE,
+        root,
+        list,
+        AtomEnum::WINDOW,
+        &[editor, private],
+    )?
+    .check()?;
+    conn.set_input_focus(InputFocus::PARENT, editor, x11rb::CURRENT_TIME)?
+        .check()?;
+    let desktop = Arc::new(X11Desktop::new()?);
+    let io = Arc::new(Harness::default());
+    let mut cfg = support::config();
+    cfg.privacy.excluded_apps = vec!["Private".into()];
+    let roi = Rect {
+        x: 0,
+        y: 0,
+        width: 10,
+        height: 10,
+    };
+    let source = Rect {
+        x: 0,
+        y: 0,
+        width: 800,
+        height: 600,
+    };
+    assert_eq!(
+        desktop.app_coverage(roi, &cfg.privacy.excluded_apps),
+        AppCoverage::Covered
+    );
+    assert_eq!(
+        desktop.app_coverage(source, &cfg.privacy.excluded_apps),
+        AppCoverage::Excluded
+    );
+    let owner = start_control(
+        cfg,
+        desktop.clone(),
+        io.clone(),
+        None,
+        ModelBundle {
+            brain: io.clone(),
+            speech: io.clone(),
+            motor: io.clone(),
+            verify: io.clone(),
+            decider: Arc::new(NoopDecider),
+            capabilities: io.capabilities,
+        },
+    )
+    .await?;
+    assert!(matches!(owner.observe_roi(Default::default(), roi).await,
+        Err(ControlError::Desktop(DesktopError::Unavailable(reason))) if reason.contains("App exclusion coverage")));
+    assert!(desktop.observe_passive(Default::default()).await.is_err());
+    let windows = desktop.list_windows().await?.unwrap();
+    assert_eq!(windows.len(), 1);
+    assert_eq!(windows[0].title, "Public Draft");
+
+    // The excluded window is now proven disjoint from the captured source,
+    // even though it is still mapped and owns keyboard focus.
+    conn.configure_window(private, &ConfigureWindowAux::new().x(850))?
+        .check()?;
+    conn.set_input_focus(InputFocus::PARENT, private, x11rb::CURRENT_TIME)?
+        .check()?;
+    let clear = owner.observe_roi(Default::default(), roi).await?;
+    assert_eq!(clear.observation_id, 1);
+    assert!(clear.active_window.is_none());
+    assert!(desktop.window_identity(&clear).is_none());
+    assert!(desktop.window_geometry(clear.observation_id).is_none());
+    assert!(
+        desktop
+            .observe_passive(Default::default())
+            .await?
+            .active_window
+            .is_none()
+    );
+    Ok(())
 }
 
 #[cfg(target_os = "linux")]

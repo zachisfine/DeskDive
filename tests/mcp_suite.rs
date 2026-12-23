@@ -1,15 +1,21 @@
+#[path = "fixtures/surface/semantic.rs"]
+pub mod semantic_fixture;
 #[path = "control_support.rs"]
 pub mod support;
 
-use std::sync::Arc;
+use std::{
+    sync::{Arc, atomic::Ordering},
+    time::Duration,
+};
 
 use base64::{Engine, engine::general_purpose::STANDARD};
 use deskdive::{
     config::AppConfig,
     control::{ControlHandle, ExecutionMode, GrantOwner, SessionState},
     daemon::{DaemonServer, LocalIpcClient, spawn_ipc_server},
-    desktop::{FakeDesktop, InputKind, MonitorInfo, Primitive, Rect},
-    mcp::{serve_rw, serve_rw_attached, serve_rw_over_ipc},
+    desktop::{FakeDesktop, InputKind, MonitorInfo, ObservationViewport, Primitive, Rect},
+    host::{Host, HostCapabilities, IpcHost, LocalHost},
+    mcp::{Dispatcher, serve_rw, serve_rw_attached, serve_rw_over_ipc},
     overlay::{FakeOverlay, NoopOverlay, PillState},
     telemetry::JsonlLedger,
     ui_copy::{ERR_MCP_BLOCKED, ERR_REVIEW_UNAVAILABLE},
@@ -92,52 +98,819 @@ fn parse_frames(output: &[u8]) -> Vec<Value> {
 
 #[tokio::test]
 async fn handshake_and_tool_discovery_are_one_frame_per_request_and_silent_for_notifications() {
-    let io = Arc::new(Harness::default());
-    let control = io.start().await;
-    let replies = exchange(&control, &[
+    for remote in [false, true] {
+        let io = Arc::new(Harness::default());
+        let control = io.start().await;
+        let replies = exchange_on(&control, remote, &[
         json!({"jsonrpc":"2.0","method":"initialize","params":{"protocolVersion":"2025-06-18","clientInfo":{"name":"local","version":"1"},"capabilities":{}},"id":"hello"}),
         json!({"jsonrpc":"2.0","method":"notifications/initialized"}),
         json!({"jsonrpc":"2.0","method":"tools/list","id":42}),
-    ]).await;
-    assert_eq!(replies.len(), 2);
-    assert_eq!(replies[0]["id"], "hello");
-    assert_eq!(replies[0]["result"]["protocolVersion"], "2025-06-18");
-    assert!(replies[0]["result"]["capabilities"]["tools"].is_object());
-    assert_eq!(replies[1]["id"], 42);
-    let tools = &replies[1]["result"]["tools"];
-    let declarations = tools.to_string();
-    for name in ["save_screenshot", "still_export"] {
-        assert!(!declarations.contains(name), "MCP advertised {name}");
-    }
-    let tools = tools.as_array().unwrap();
-    assert_eq!(tools.len(), 6);
-    for name in [
-        "desktop_observe",
-        "desktop_act",
-        "overlay_annotate",
-        "session_status",
-        "session_resume",
-        "session_stop",
-    ] {
-        let tool = tools.iter().find(|item| item["name"] == name).unwrap();
-        assert_eq!(tool["inputSchema"]["type"], "object");
-        let properties = &tool["inputSchema"]["properties"];
-        if name == "desktop_act" {
-            assert_eq!(
-                properties["post_action"]["enum"],
-                json!(["automatic", "client_managed"])
-            );
-            assert_eq!(properties["post_action"]["default"], "automatic");
-            assert_eq!(properties["return_observation"]["default"], false);
-        } else {
-            assert!(properties.get("post_action").is_none());
-            assert!(properties.get("return_observation").is_none());
+        call(43, "session_status", json!({})),
+        ]).await;
+        assert_eq!(replies.len(), 3);
+        assert_eq!(replies[0]["id"], "hello");
+        assert_eq!(replies[0]["result"]["protocolVersion"], "2025-06-18");
+        assert!(replies[0]["result"]["capabilities"]["tools"].is_object());
+        assert_eq!(replies[1]["id"], 42);
+        let tools = &replies[1]["result"]["tools"];
+        let declarations = tools.to_string();
+        for name in ["save_screenshot", "still_export"] {
+            assert!(!declarations.contains(name), "MCP advertised {name}");
         }
+        let tools = tools.as_array().unwrap();
+        assert_eq!(tools.len(), 6);
+        for name in [
+            "desktop_observe",
+            "desktop_act",
+            "overlay_annotate",
+            "session_status",
+            "session_resume",
+            "session_stop",
+        ] {
+            let tool = tools.iter().find(|item| item["name"] == name).unwrap();
+            assert_eq!(tool["inputSchema"]["type"], "object");
+            let properties = &tool["inputSchema"]["properties"];
+            if name == "desktop_act" {
+                assert_eq!(
+                    properties["post_action"]["enum"],
+                    json!(["automatic", "client_managed"])
+                );
+                assert_eq!(properties["post_action"]["default"], "automatic");
+                assert_eq!(properties["return_observation"]["default"], false);
+                assert_eq!(properties["request_id"]["type"], "string");
+                assert!(properties["coordinates"].is_object());
+                for action in [
+                    "text",
+                    "key",
+                    "click",
+                    "move",
+                    "drag",
+                    "scroll",
+                    "inspect",
+                    "wait",
+                    "circle",
+                    "box",
+                    "arrow",
+                    "label",
+                    "begin_turn",
+                    "finish",
+                    "hold",
+                    "release",
+                ] {
+                    assert!(
+                        properties["action"]["properties"][action].is_object(),
+                        "missing action {action}"
+                    );
+                }
+            } else {
+                assert!(properties.get("post_action").is_none());
+                assert!(properties.get("return_observation").is_none());
+            }
+            match name {
+                "desktop_observe" => {
+                    assert_eq!(properties["include_image"]["type"], "boolean");
+                    assert_eq!(properties["include_image"]["default"], true);
+                    assert!(properties["source"].is_object());
+                    for selector in ["monitor_id", "roi", "max_size", "since_observation_id"] {
+                        assert!(properties[selector].is_object());
+                    }
+                }
+                "session_status" => {
+                    assert_eq!(properties["get_result"]["type"], "string");
+                    assert_eq!(properties["take_command"]["type"], "boolean");
+                    assert_eq!(properties["request_id"]["type"], "string");
+                }
+                "overlay_annotate" => {
+                    assert_eq!(properties["request_id"]["type"], "string");
+                    assert!(
+                        properties["shapes"]["items"]["properties"]["normalized_rect"].is_object()
+                    );
+                }
+                _ => {}
+            }
+        }
+        assert_eq!(replies[2]["id"], 43);
+        let status = &replies[2]["result"]["structuredContent"];
+        let wire = &status["host_capabilities"];
+        assert!(wire["operations"]["semantic_only"].is_boolean());
+        let caps: HostCapabilities = serde_json::from_value(wire.clone()).unwrap();
+        assert_eq!(caps.surface.kind, deskdive::surface::SurfaceKind::Native);
+        assert!(caps.operations.observe && caps.operations.annotate && caps.operations.get_result);
+        assert!(caps.action_admission);
+        assert_eq!(caps.surface.max_hold_ms, 0);
+        assert!(status["grant_owner"].is_null());
+        assert_eq!(io.captures.load(Ordering::Relaxed), 0);
     }
 }
 
 fn call(id: i64, name: &str, arguments: Value) -> Value {
     json!({"jsonrpc":"2.0","id":id,"method":"tools/call","params":{"name":name,"arguments":arguments}})
+}
+
+#[tokio::test]
+async fn status_refreshes_admission_without_replacing_the_registered_client() {
+    let io = Arc::new(Harness::default());
+    let control = io.start().await;
+    let host = LocalHost::new(control.clone());
+    let dispatcher = Dispatcher::new(&host);
+    let status = || dispatcher.dispatch(call(1, "session_status", json!({})));
+    let first = status().await.unwrap();
+    let caps = &first["result"]["structuredContent"]["host_capabilities"];
+    assert_eq!(caps["action_admission"], true);
+    for mode in [ExecutionMode::Guide, ExecutionMode::Standard] {
+        control.set_execution_mode(mode).await.unwrap();
+        let refreshed = status().await.unwrap();
+        let current = &refreshed["result"]["structuredContent"]["host_capabilities"];
+        assert_eq!(current["client_scope"], caps["client_scope"]);
+        assert_eq!(current["action_admission"], mode == ExecutionMode::Standard);
+    }
+    dispatcher.retire().await;
+}
+
+#[tokio::test(start_paused = true)]
+async fn failed_reads_keep_the_registered_client_and_its_turn_results() {
+    let io = Arc::new(Harness::default());
+    let control = io.start().await;
+    let provider = Arc::new(semantic_fixture::Provider::default());
+    provider.snapshot_mode.store(1, Ordering::Relaxed);
+    let host = LocalHost::new(control.clone()).with_semantic_provider(provider);
+    let dispatcher = Dispatcher::new(&host);
+    let status = || dispatcher.dispatch(call(1, "session_status", json!({})));
+    let first = status().await.unwrap();
+    let client = &first["result"]["structuredContent"]["host_capabilities"]["client_scope"];
+    let begin = dispatcher
+        .dispatch(call(
+            2,
+            "desktop_act",
+            json!({"request_id":"1","action":{"begin_turn":{}}}),
+        ))
+        .await
+        .unwrap();
+    assert!(begin["result"]["structuredContent"]["state"]["begun"].is_object());
+    for args in [
+        json!({"monitor_id":"missing"}),
+        json!({"source":{"surface_id":"1","observation_id":"1"},
+            "roi":{"x":0,"y":10,"width":40,"height":20}}),
+        json!({"include_image":false}),
+    ] {
+        // Owner authorizes the read before capture, source lookup or traversal fails.
+        tokio::time::advance(Duration::from_secs(10 * 60)).await;
+        let failed = dispatcher
+            .dispatch(call(3, "desktop_observe", args))
+            .await
+            .unwrap();
+        assert!(failed["error"].is_object(), "{failed}");
+        tokio::time::advance(Duration::from_secs(6 * 60)).await;
+        let current = status().await.unwrap();
+        let data = &current["result"]["structuredContent"];
+        assert_eq!(data["supervision"]["external_working"], true);
+        assert_eq!(&data["host_capabilities"]["client_scope"], client);
+        let lookup = dispatcher
+            .dispatch(call(4, "session_status", json!({"get_result":"1"})))
+            .await
+            .unwrap();
+        assert_eq!(lookup["result"], begin["result"]);
+    }
+    dispatcher.retire().await;
+    control.stop().await.unwrap();
+}
+
+#[tokio::test]
+async fn paused_registration_recovers_semantic_reads_and_source_crops_after_resume() {
+    let io = Arc::new(Harness::default());
+    let control = io.start().await;
+    let provider = Arc::new(semantic_fixture::Provider::default());
+    provider.snapshot_mode.store(2, Ordering::Relaxed);
+    let host = LocalHost::new(control.clone()).with_semantic_provider(provider);
+    let dispatcher = Dispatcher::new(&host);
+    let status = || dispatcher.dispatch(call(1, "session_status", json!({})));
+    let observe = |args| dispatcher.dispatch(call(2, "desktop_observe", args));
+    control.pause().await.unwrap();
+    let paused = status().await.unwrap();
+    let caps = &paused["result"]["structuredContent"]["host_capabilities"];
+    assert_eq!(caps["operations"]["semantic_only"], false);
+    assert_eq!(caps["operations"]["crop"], false);
+    assert_blocked(
+        &observe(json!({"include_image":false})).await.unwrap(),
+        "paused",
+    );
+
+    control.resume().await.unwrap();
+    let snapshot = observe(json!({"include_image":false})).await.unwrap();
+    assert!(
+        snapshot["result"]["structuredContent"]["semantic"].is_object(),
+        "{snapshot}"
+    );
+    assert_eq!(io.captures.load(Ordering::Relaxed), 0);
+    let image = observe(json!({})).await.unwrap();
+    let meta: Value =
+        serde_json::from_str(image["result"]["content"][0]["text"].as_str().unwrap()).unwrap();
+    let crop = observe(json!({
+        "source":meta["viewport"]["source"], "roi":{"x":0,"y":10,"width":40,"height":20}
+    }))
+    .await
+    .unwrap();
+    assert_eq!(
+        crop["result"]["content"][1]["mimeType"], "image/jpeg",
+        "{crop}"
+    );
+    assert_eq!(io.captures.load(Ordering::Relaxed), 1);
+    let resumed = status().await.unwrap();
+    let current = &resumed["result"]["structuredContent"]["host_capabilities"];
+    assert_eq!(current["client_scope"], caps["client_scope"]);
+    assert_eq!(current["operations"]["semantic_only"], true);
+    assert_eq!(current["operations"]["crop"], true);
+    dispatcher.retire().await;
+    control.stop().await.unwrap();
+}
+
+#[tokio::test(start_paused = true)]
+async fn blocked_reads_do_not_extend_an_idle_registration() {
+    let io = Arc::new(Harness::default());
+    let control = io.start().await;
+    let host = LocalHost::new(control.clone());
+    let dispatcher = Dispatcher::new(&host);
+    let status = || dispatcher.dispatch(call(1, "session_status", json!({})));
+    let first = status().await.unwrap();
+    control.pause().await.unwrap();
+    tokio::time::advance(Duration::from_secs(10 * 60)).await;
+    let denied = dispatcher
+        .dispatch(call(2, "desktop_observe", json!({})))
+        .await
+        .unwrap();
+    assert_blocked(&denied, "paused");
+    control.resume().await.unwrap();
+    tokio::time::advance(Duration::from_secs(6 * 60)).await;
+    let next = status().await.unwrap();
+    assert_ne!(
+        first["result"]["structuredContent"]["host_capabilities"]["client_scope"],
+        next["result"]["structuredContent"]["host_capabilities"]["client_scope"]
+    );
+    dispatcher.retire().await;
+    control.stop().await.unwrap();
+}
+
+#[tokio::test(start_paused = true)]
+async fn same_session_expiry_renews_fresh_reads_only() {
+    let io = Arc::new(Harness::default());
+    let control = io.start().await;
+    let host = LocalHost::new(control.clone());
+    let dispatcher = Dispatcher::new(&host);
+    let status = || dispatcher.dispatch(call(1, "session_status", json!({})));
+    let observe = || dispatcher.dispatch(call(2, "desktop_observe", json!({})));
+    let first = status().await.unwrap();
+    let old = &first["result"]["structuredContent"];
+    assert_eq!(observe().await.unwrap()["result"]["isError"], false);
+    let idle = Duration::from_secs(15 * 60 + 1);
+    tokio::time::advance(idle).await;
+    let expired = dispatcher
+        .dispatch(call(
+            3,
+            "desktop_act",
+            json!({"request_id":"1","action":{"text":"never retry"}}),
+        ))
+        .await
+        .unwrap();
+    assert_eq!(expired["error"]["code"], -32000, "{expired}");
+    assert!(io.applied.lock().unwrap().is_empty());
+    let image = observe().await.unwrap();
+    assert_eq!(image["result"]["isError"], false, "{image}");
+    let second = status().await.unwrap();
+    let fresh = &second["result"]["structuredContent"];
+    assert_eq!(old["session_id"], fresh["session_id"]);
+    assert_ne!(
+        old["host_capabilities"]["client_scope"],
+        fresh["host_capabilities"]["client_scope"]
+    );
+    tokio::time::advance(idle).await;
+    let third = status().await.unwrap();
+    assert_ne!(
+        third["result"]["structuredContent"]["host_capabilities"]["client_scope"],
+        fresh["host_capabilities"]["client_scope"]
+    );
+    let no_view = dispatcher
+        .dispatch(call(
+            4,
+            "desktop_act",
+            json!({"request_id":"2","action":{"text":"stale"}}),
+        ))
+        .await
+        .unwrap();
+    assert_eq!(
+        no_view["error"]["message"],
+        "Observe before a scoped action"
+    );
+    assert!(io.applied.lock().unwrap().is_empty());
+    dispatcher.retire().await;
+}
+
+#[tokio::test]
+async fn session_reset_renegotiates_registration_and_forgets_views_and_replay_sources() {
+    for remote in [false, true] {
+        let io = Arc::new(Harness::default());
+        let control = io.start().await;
+        let dir = tempfile::tempdir().unwrap();
+        let (server, ipc) = ipc_peer(&control, dir.path());
+        let listener = remote.then(|| spawn_ipc_server(ipc.endpoint(), server.clone()).unwrap());
+        let host: Box<dyn Host> = if remote {
+            Box::new(IpcHost::new(ipc))
+        } else {
+            Box::new(LocalHost::new(control.clone()))
+        };
+        let dispatcher = Dispatcher::new(host.as_ref());
+        let status = || dispatcher.dispatch(call(1, "session_status", json!({})));
+        let first = status().await.unwrap();
+        let old = &first["result"]["structuredContent"];
+        let crop = dispatcher
+            .dispatch(call(
+                2,
+                "desktop_observe",
+                json!({"roi":{"x":0,"y":10,"width":40,"height":20}}),
+            ))
+            .await
+            .unwrap();
+        assert_eq!(crop["result"]["isError"], false, "{crop}");
+        let act = call(
+            3,
+            "desktop_act",
+            json!({"request_id":"1","action":{"text":"once"}}),
+        );
+        let initial = dispatcher.dispatch(act.clone()).await.unwrap();
+        assert_eq!(initial["result"]["isError"], false, "{initial}");
+
+        host.reset_session().await.unwrap();
+        // Never replay a mutation under a replacement registration.
+        let expired = dispatcher
+            .dispatch(call(
+                4,
+                "desktop_act",
+                json!({"request_id":"2","action":{"begin_turn":{}}}),
+            ))
+            .await
+            .unwrap();
+        assert_eq!(expired["error"]["code"], -32000, "{expired}");
+        let second = status().await.unwrap();
+        let fresh = &second["result"]["structuredContent"];
+        assert_ne!(fresh["session_id"], old["session_id"]);
+        assert_ne!(
+            fresh["host_capabilities"]["client_scope"],
+            old["host_capabilities"]["client_scope"]
+        );
+        let stale = dispatcher.dispatch(act.clone()).await.unwrap();
+        assert_eq!(
+            stale["error"]["message"], "Observe before a scoped action",
+            "{stale}"
+        );
+        assert_eq!(io.applied.lock().unwrap().len(), 1);
+        let observe = || dispatcher.dispatch(call(4, "desktop_observe", json!({})));
+        let image = observe().await.unwrap();
+        assert_eq!(
+            image["result"]["content"][1]["mimeType"], "image/jpeg",
+            "{image}"
+        );
+        let next = dispatcher.dispatch(act).await.unwrap();
+        assert_eq!(next["result"]["isError"], false, "{next}");
+        assert_eq!(io.applied.lock().unwrap().len(), 2);
+
+        // A fresh image read must also work without an intervening status tool call.
+        host.reset_session().await.unwrap();
+        let image = observe().await.unwrap();
+        assert_eq!(
+            image["result"]["content"][1]["mimeType"], "image/jpeg",
+            "{image}"
+        );
+        dispatcher.retire().await;
+        control.stop().await.unwrap();
+        if let Some(listener) = listener {
+            server.cancellation_token().cancel();
+            listener.await.unwrap().unwrap();
+        }
+    }
+}
+
+#[tokio::test]
+async fn only_the_selected_mcp_client_can_take_a_hud_command() {
+    use deskdive::overlay::OverlayEvent;
+
+    let io = Arc::new(Harness::default());
+    let control = io.start().await;
+    let local = LocalHost::new(control.clone());
+    let dir = tempfile::tempdir().unwrap();
+    let (server, ipc) = ipc_peer(&control, dir.path());
+    let listener = spawn_ipc_server(ipc.endpoint(), server.clone()).unwrap();
+    let remote = IpcHost::new(ipc);
+    let selected = Dispatcher::new(&remote);
+    let other = Dispatcher::new(&local);
+    let status = other
+        .dispatch(call(1, "session_status", json!({})))
+        .await
+        .unwrap();
+    assert_eq!(
+        status["result"]["structuredContent"]["host_capabilities"]["operations"]["take_command"],
+        true
+    );
+    let start = selected
+        .dispatch(call(
+            1,
+            "desktop_act",
+            json!({"action":{"begin_turn":{}},"request_id":"1"}),
+        ))
+        .await
+        .unwrap();
+    assert!(
+        start["result"]["structuredContent"]["state"]["begun"].is_object(),
+        "{start}"
+    );
+    control.begin_edit().await.unwrap();
+    let text = "check the latest draft";
+    io.hud.push(OverlayEvent::SubmitCommand(text.into()));
+    tokio::time::timeout(Duration::from_secs(2), async {
+        while control.status().await.unwrap().state == SessionState::Editing {
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .unwrap();
+
+    let take = |id| {
+        call(
+            id,
+            "session_status",
+            json!({"take_command":true,"request_id":id.to_string()}),
+        )
+    };
+    let empty = json!({"command":null});
+    let unselected = other.dispatch(take(2)).await.unwrap();
+    assert_eq!(
+        unselected["result"]["structuredContent"]["state"], empty,
+        "{unselected}"
+    );
+    assert!(!unselected.to_string().contains(text));
+    let status = selected
+        .dispatch(call(2, "session_status", json!({})))
+        .await
+        .unwrap();
+    assert!(!status.to_string().contains(text));
+    for invalid in [
+        json!({"take_command":true}),
+        json!({"take_command":true,"request_id":"2","get_result":"1"}),
+        json!({"take_command":false,"request_id":"2"}),
+    ] {
+        let rejected = selected
+            .dispatch(call(2, "session_status", invalid))
+            .await
+            .unwrap();
+        assert_eq!(rejected["error"]["code"], -32602, "{rejected}");
+    }
+    let taken = selected.dispatch(take(2)).await.unwrap();
+    assert_eq!(
+        taken["result"]["structuredContent"],
+        json!({"request_id":"2","state":{"command":text}}),
+        "{taken}"
+    );
+    assert_eq!(selected.dispatch(take(2)).await.unwrap(), taken);
+    let lookup = selected
+        .dispatch(call(4, "session_status", json!({"get_result":"2"})))
+        .await
+        .unwrap();
+    assert_eq!(lookup["result"], taken["result"]);
+    let next = selected.dispatch(take(3)).await.unwrap();
+    assert_eq!(next["result"]["structuredContent"]["state"], empty);
+    assert!(io.brain_inputs.lock().unwrap().is_empty());
+    assert!(io.applied.lock().unwrap().is_empty());
+    selected.retire().await;
+    other.retire().await;
+    control.stop().await.unwrap();
+    server.cancellation_token().cancel();
+    listener.await.unwrap().unwrap();
+}
+
+#[tokio::test]
+async fn semantic_only_rejects_each_image_selector_before_any_host_request() {
+    use deskdive::daemon::{DaemonIpc, IpcRequest, IpcResponse};
+
+    struct NoRequests;
+    impl DaemonIpc for NoRequests {
+        fn request(
+            &self,
+            request: IpcRequest,
+        ) -> futures::future::BoxFuture<'_, std::io::Result<IpcResponse>> {
+            panic!("invalid semantic selector reached IPC: {request:?}")
+        }
+    }
+
+    let requests: Vec<_> = [
+        json!({"monitor_id":"left"}),
+        json!({"roi":{"x":0,"y":10,"width":20,"height":20}}),
+        json!({"max_size":[20,20]}),
+        json!({"since_observation_id":1}),
+    ]
+    .into_iter()
+    .enumerate()
+    .map(|(index, mut args)| {
+        args["include_image"] = false.into();
+        call(index as i64 + 1, "desktop_observe", args)
+    })
+    .collect();
+    let io = Arc::new(Harness::default());
+    let control = io.start().await;
+    let before = control.status().await.unwrap();
+    let local = exchange(&control, &requests).await;
+    let mut output = Vec::new();
+    serve_rw_over_ipc(
+        Arc::new(NoRequests),
+        request_lines(&requests).as_slice(),
+        &mut output,
+    )
+    .await
+    .unwrap();
+    assert_eq!(parse_frames(&output), local);
+    assert_eq!(local.len(), requests.len());
+    for reply in local {
+        assert_eq!(reply["error"]["code"], -32602);
+        assert!(
+            reply["error"]["message"]
+                .as_str()
+                .unwrap()
+                .contains("include_image=true")
+        );
+    }
+    assert_eq!(control.status().await.unwrap(), before);
+    assert!(!io.trace.lock().unwrap().contains(&"observe"));
+    assert!(io.applied.lock().unwrap().is_empty());
+    control.stop().await.unwrap();
+}
+
+#[tokio::test]
+async fn semantic_only_negotiation_never_falls_back_to_images_or_replaces_a_crop() {
+    use deskdive::{
+        daemon::{DaemonIpc, ExternalIpcRequest, IpcRequest, IpcResponse},
+        desktop::{SemanticSnapshot, WindowIdentity, semantic::SemanticNode},
+        host::{ExternalReply, ExternalRequest},
+    };
+    use std::sync::Mutex;
+
+    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+    enum Mode {
+        Legacy,
+        MissingFlag,
+        Unsupported,
+        UnavailableSnapshot,
+        Snapshot,
+    }
+    struct Peer {
+        server: DaemonServer,
+        mode: Mode,
+        requests: Mutex<Vec<IpcRequest>>,
+    }
+    impl DaemonIpc for Peer {
+        fn request(
+            &self,
+            request: IpcRequest,
+        ) -> futures::future::BoxFuture<'_, std::io::Result<IpcResponse>> {
+            Box::pin(async move {
+                self.requests.lock().unwrap().push(request.clone());
+                match &request {
+                    IpcRequest::External(ExternalIpcRequest {
+                        request: ExternalRequest::RegisterClient,
+                        ..
+                    }) if self.mode == Mode::Legacy => {
+                        return Err(std::io::ErrorKind::UnexpectedEof.into());
+                    }
+                    IpcRequest::External(ExternalIpcRequest {
+                        request: ExternalRequest::RegisterClient,
+                        ..
+                    }) => {
+                        let IpcResponse::External(ExternalReply::Registered(mut caps)) =
+                            self.server.request(request).await
+                        else {
+                            panic!("expected host registration")
+                        };
+                        caps.operations.semantic_only =
+                            matches!(self.mode, Mode::UnavailableSnapshot | Mode::Snapshot);
+                        if self.mode == Mode::MissingFlag {
+                            let mut old = serde_json::to_value(caps).unwrap();
+                            old["operations"]
+                                .as_object_mut()
+                                .unwrap()
+                                .remove("semantic_only");
+                            caps = serde_json::from_value(old).unwrap();
+                        }
+                        return Ok(IpcResponse::External(ExternalReply::Registered(caps)));
+                    }
+                    IpcRequest::External(ExternalIpcRequest {
+                        request:
+                            ExternalRequest::Observe {
+                                client,
+                                include_image: false,
+                                monitor_id,
+                                roi,
+                                max_size,
+                                since_observation_id,
+                            },
+                        ..
+                    }) => {
+                        assert!(
+                            monitor_id.is_none()
+                                && roi.is_none()
+                                && max_size.is_none()
+                                && since_observation_id.is_none()
+                        );
+                        if self.mode == Mode::UnavailableSnapshot {
+                            return Ok(IpcResponse::Error {
+                                code: "unavailable".into(),
+                                message: "semantic_only unavailable".into(),
+                            });
+                        }
+                        assert_eq!(self.mode, Mode::Snapshot);
+                        // A deterministic semantic adapter reply at the IPC boundary.
+                        // It uses a real Owner registration without traversing the test
+                        // runner's desktop accessibility tree.
+                        let access = self
+                            .server
+                            .control()
+                            .observation_access(*client)
+                            .await
+                            .unwrap();
+                        return Ok(IpcResponse::External(ExternalReply::Semantic(
+                            SemanticSnapshot {
+                                binding: access.binding.reference,
+                                sampled_mono_us: 42,
+                                topology_revision: access.topology_revision,
+                                window: WindowIdentity {
+                                    id: "draft".into(),
+                                    app: Some("Editor".into()),
+                                    process_id: None,
+                                    lifetime: None,
+                                },
+                                nodes: vec![SemanticNode {
+                                    id: 1,
+                                    parent: None,
+                                    role: "window".into(),
+                                    protected: false,
+                                    name: Some("Draft".into()),
+                                    bounds: None,
+                                }],
+                                truncated: false,
+                            },
+                        )));
+                    }
+                    IpcRequest::ObserveSince { .. } if self.mode == Mode::Legacy => {
+                        return Ok(IpcResponse::Error {
+                            code: "protocol_mismatch".into(),
+                            message: "legacy observe".into(),
+                        });
+                    }
+                    _ => {}
+                }
+                Ok(self.server.request(request).await)
+            })
+        }
+    }
+
+    for mode in [
+        Mode::Legacy,
+        Mode::MissingFlag,
+        Mode::Unsupported,
+        Mode::UnavailableSnapshot,
+        Mode::Snapshot,
+    ] {
+        let io = Arc::new(Harness::default());
+        let control = io.start().await;
+        let dir = tempfile::tempdir().unwrap();
+        let (server, _) = ipc_peer(&control, dir.path());
+        let peer = Arc::new(Peer {
+            server: server.clone(),
+            mode,
+            requests: Mutex::default(),
+        });
+        let host = IpcHost::new(peer.clone());
+        let dispatcher = Dispatcher::new(&host);
+        let assert_semantic_reply = |reply: &Value| {
+            if mode == Mode::Snapshot {
+                let result = &reply["result"];
+                assert_eq!(result["isError"], false, "{reply}");
+                assert_eq!(result["content"].as_array().unwrap().len(), 1);
+                assert_eq!(result["content"][0]["type"], "text");
+                let data = &result["structuredContent"];
+                let snapshot: SemanticSnapshot =
+                    serde_json::from_value(data["semantic"].clone()).unwrap();
+                assert_eq!(snapshot.sampled_mono_us, 42);
+                assert_eq!(snapshot.nodes[0].name.as_deref(), Some("Draft"));
+                assert_eq!(data, &json!({"semantic":snapshot}));
+            } else {
+                assert_eq!(reply["error"]["code"], -32000, "{mode:?}: {reply}");
+                assert!(reply.get("result").is_none());
+            }
+        };
+
+        let initial = control.status().await.unwrap();
+        let semantic = dispatcher
+            .dispatch(call(1, "desktop_observe", json!({"include_image":false})))
+            .await
+            .unwrap();
+        assert_semantic_reply(&semantic);
+        assert_eq!(control.status().await.unwrap(), initial);
+        assert!(!io.trace.lock().unwrap().contains(&"observe"));
+        assert_eq!(server.host().jpeg_encodes(), 0);
+        assert!(peer.requests.lock().unwrap().iter().all(|request| matches!(
+            request,
+            IpcRequest::StatusCurrent
+                | IpcRequest::External(ExternalIpcRequest {
+                    request: ExternalRequest::RegisterClient
+                        | ExternalRequest::Observe {
+                            include_image: false,
+                            ..
+                        },
+                    ..
+                })
+        )));
+
+        let status = dispatcher
+            .dispatch(call(2, "session_status", json!({})))
+            .await
+            .unwrap();
+        let caps = &status["result"]["structuredContent"]["host_capabilities"];
+        if mode == Mode::Legacy {
+            assert!(caps.is_null());
+        } else {
+            assert_eq!(
+                caps["operations"]["semantic_only"],
+                matches!(mode, Mode::UnavailableSnapshot | Mode::Snapshot)
+            );
+        }
+
+        let crop = dispatcher
+            .dispatch(call(
+                3,
+                "desktop_observe",
+                json!({"roi":{"x":0,"y":10,"width":40,"height":20}}),
+            ))
+            .await
+            .unwrap();
+        assert_eq!(
+            crop["result"]["content"][1]["mimeType"], "image/jpeg",
+            "{crop}"
+        );
+        let before = control.status().await.unwrap();
+        let encodes = server.host().jpeg_encodes();
+        let calls = peer.requests.lock().unwrap().len();
+        let semantic = dispatcher
+            .dispatch(call(4, "desktop_observe", json!({"include_image":false})))
+            .await
+            .unwrap();
+        assert_semantic_reply(&semantic);
+        {
+            let requests = peer.requests.lock().unwrap();
+            // Only registered peers have Session-scoped capabilities. A
+            // legacy peer has already rejected the registration protocol.
+            let suffix = match &requests[calls..] {
+                [] if mode == Mode::Legacy => &requests[calls..],
+                [IpcRequest::StatusCurrent, rest @ ..] if mode != Mode::Legacy => rest,
+                other => panic!("unexpected semantic requests for {mode:?}: {other:?}"),
+            };
+            if matches!(mode, Mode::UnavailableSnapshot | Mode::Snapshot) {
+                assert!(
+                    matches!(
+                        suffix,
+                        [IpcRequest::External(ExternalIpcRequest {
+                            request: ExternalRequest::Observe { client, include_image: false, .. },
+                            ..
+                        })] if json!(client) == caps["client_scope"]
+                    ),
+                    "{suffix:?}"
+                );
+            } else {
+                assert!(suffix.is_empty(), "{suffix:?}");
+            }
+        }
+        assert_eq!(io.captures.load(Ordering::Relaxed), 1);
+        assert_eq!(server.host().jpeg_encodes(), encodes);
+        assert_eq!(control.status().await.unwrap(), before);
+        let rejected = dispatcher
+            .dispatch(point_scroll("automatic", true))
+            .await
+            .unwrap();
+        assert_eq!(rejected["error"]["code"], -32602);
+        assert!(io.applied.lock().unwrap().is_empty());
+        let image = dispatcher
+            .dispatch(call(5, "desktop_observe", json!({"include_image":true})))
+            .await
+            .unwrap();
+        assert_eq!(image["result"]["content"][1]["mimeType"], "image/jpeg");
+        assert_eq!(io.captures.load(Ordering::Relaxed), 2);
+        if mode == Mode::Snapshot {
+            host.reset_session().await.unwrap();
+            let semantic = dispatcher
+                .dispatch(call(6, "desktop_observe", json!({"include_image":false})))
+                .await
+                .unwrap();
+            assert_semantic_reply(&semantic);
+            assert_eq!(io.captures.load(Ordering::Relaxed), 2);
+        }
+        dispatcher.retire().await;
+        control.stop().await.unwrap();
+    }
 }
 
 fn point_scroll(post_action: &str, return_observation: bool) -> Value {
@@ -181,6 +954,11 @@ async fn point_feedback_is_independent_of_verification_on_both_transports() {
                 assert_eq!(
                     io.checks.lock().unwrap().len(),
                     usize::from(policy == "automatic")
+                );
+                assert_eq!(
+                    io.captures.load(Ordering::Relaxed),
+                    1 + u64::from(requested || policy == "automatic"),
+                    "verification and inline feedback must share one post-action capture"
                 );
                 if requested {
                     assert!(result.get("structuredContent").is_none());
@@ -445,6 +1223,62 @@ async fn a_returned_post_frame_is_the_next_implicit_action_target() {
         assert_eq!(click["status"], "executed", "{click}");
         assert_eq!(click["observation_id"], id);
         assert_eq!(io.applied.lock().unwrap()[1].0, id);
+    }
+}
+
+#[tokio::test]
+async fn correlated_mcp_actions_replay_the_original_source_and_reject_changed_payloads() {
+    for remote in [false, true] {
+        let io = Arc::new(Harness::default());
+        let control = io.start().await;
+        let requests = [
+            call(1, "desktop_observe", json!({})),
+            call(
+                2,
+                "desktop_act",
+                json!({"request_id":"1","action":{"text":"once"}}),
+            ),
+            call(3, "session_status", json!({"get_result":"1"})),
+            call(4, "desktop_observe", json!({})),
+            // The legacy action and ready-update forms normalize to the same
+            // canonical mutation. The omitted source was fixed on first use.
+            call(
+                5,
+                "desktop_act",
+                json!({"request_id":"1","update":{"ready":{"text":"once"}}}),
+            ),
+            call(
+                6,
+                "desktop_act",
+                json!({"request_id":"1","action":{"text":"different"}}),
+            ),
+            call(7, "session_status", json!({"get_result":"1"})),
+        ];
+        let replies = exchange_on(&control, remote, &requests).await;
+        let applied = &replies[1]["result"];
+        assert_eq!(
+            applied["structuredContent"]["status"], "executed",
+            "{applied}"
+        );
+        assert_eq!(applied["structuredContent"]["observation_id"], 1);
+        let fresh: Value =
+            serde_json::from_str(replies[3]["result"]["content"][0]["text"].as_str().unwrap())
+                .unwrap();
+        assert!(fresh["observation_id"].as_u64().unwrap() > 1);
+        for index in [2, 4, 6] {
+            assert_eq!(&replies[index]["result"], applied);
+        }
+        assert_eq!(replies[5]["result"]["isError"], true);
+        assert_eq!(
+            replies[5]["result"]["structuredContent"]["state"],
+            json!({"refused":"idempotency_conflict"})
+        );
+        assert_eq!(
+            io.applied.lock().unwrap().as_slice(),
+            &[(1, Primitive::Text("once".into()))]
+        );
+        assert_eq!(control.status().await.unwrap().grant_owner, None);
+        control.stop().await.unwrap();
     }
 }
 
@@ -862,10 +1696,36 @@ async fn observe_crops_virtual_pixels_before_resizing_and_preserves_action_bound
     assert_eq!(meta["roi"], roi);
     assert_eq!(meta["width"], 20);
     assert_eq!(meta["height"], 10);
+    let viewport: ObservationViewport = serde_json::from_value(meta["viewport"].clone()).unwrap();
+    assert_eq!(viewport.source.observation_id.get(), 1);
+    assert_eq!(viewport.source_bounds, bounds);
+    assert_eq!(viewport.source_raster, (80, 40));
+    assert_eq!(
+        viewport.crop,
+        Rect {
+            x: 40,
+            y: 0,
+            width: 40,
+            height: 20,
+        }
+    );
+    assert_eq!(viewport.delivered_raster, pixels.dimensions());
+    assert_eq!(viewport.to_source_pixel((0, 0)).unwrap(), (-40, 10));
+    assert_eq!(viewport.to_source_pixel((19, 9)).unwrap(), (-1, 29));
     assert_eq!(
         replies[1]["result"]["structuredContent"]["status"],
         "unchanged"
     );
+    let unchanged: ObservationViewport =
+        serde_json::from_value(replies[1]["result"]["structuredContent"]["viewport"].clone())
+            .unwrap();
+    assert_eq!(unchanged.source.observation_id.get(), 2);
+    assert_eq!(unchanged.source.surface_id, viewport.source.surface_id);
+    assert_ne!(unchanged.view_id, viewport.view_id);
+    assert_eq!(unchanged.crop, viewport.crop);
+    assert_eq!(unchanged.delivered_raster, viewport.delivered_raster);
+    assert_eq!(unchanged.topology_revision, viewport.topology_revision);
+    assert_eq!(unchanged.layout_revision, viewport.layout_revision);
     assert_eq!(replies[2]["result"]["content"][1]["mimeType"], "image/jpeg");
 }
 
@@ -1125,6 +1985,194 @@ async fn pipelined_stop_does_not_wait_for_a_long_action_or_unblock_queued_input(
         "terminated"
     );
     assert!(io.applied.lock().unwrap().is_empty());
+}
+
+#[tokio::test]
+async fn scoped_release_and_lookup_overtake_queued_requests_during_a_hold() {
+    use deskdive::{
+        control::{StepRef, start_control},
+        models::routing::{RoutingConfig, build_models},
+    };
+    use tokio::io::{AsyncBufRead, AsyncBufReadExt, AsyncWrite, AsyncWriteExt, BufReader, duplex};
+    use tokio::time::timeout;
+
+    async fn send(writer: &mut (impl AsyncWrite + Unpin), requests: &[Value]) {
+        writer.write_all(&request_lines(requests)).await.unwrap();
+        writer.flush().await.unwrap();
+    }
+    async fn read(reader: &mut (impl AsyncBufRead + Unpin)) -> Value {
+        let mut line = String::new();
+        assert!(
+            timeout(Duration::from_secs(3), reader.read_line(&mut line))
+                .await
+                .unwrap()
+                .unwrap()
+                > 0
+        );
+        parse_frames(line.as_bytes()).remove(0)
+    }
+
+    for remote in [false, true] {
+        let desktop = Arc::new(FakeDesktop::new());
+        let control = start_control(
+            deskdive::control::ControlConfig {
+                max_hold_ms: 1000,
+                ..config()
+            },
+            desktop.clone(),
+            Arc::new(FakeOverlay::new()),
+            None,
+            build_models(&RoutingConfig::default()).unwrap(),
+        )
+        .await
+        .unwrap();
+        let dir = tempfile::tempdir().unwrap();
+        let (server, ipc) = ipc_peer(&control, dir.path());
+        let listener = remote.then(|| spawn_ipc_server(ipc.endpoint(), server.clone()).unwrap());
+        let (client, pipe) = duplex(8192);
+        let (reader, writer) = tokio::io::split(pipe);
+        let task = if remote {
+            tokio::spawn(serve_rw_over_ipc(ipc, BufReader::new(reader), writer))
+        } else {
+            tokio::spawn(serve_rw(control.clone(), BufReader::new(reader), writer))
+        };
+        let (reader, mut writer) = tokio::io::split(client);
+        let mut reader = BufReader::new(reader);
+
+        send(&mut writer, &[call(1, "session_status", json!({}))]).await;
+        let status = read(&mut reader).await;
+        let caps = &status["result"]["structuredContent"]["host_capabilities"];
+        assert_eq!(caps["surface"]["gestures"]["hold"], true);
+        assert_eq!(caps["surface"]["max_hold_ms"], 1000);
+        assert_eq!(caps["operations"]["release"], true);
+        send(
+            &mut writer,
+            &[call(
+                2,
+                "desktop_act",
+                json!({"action":{"begin_turn":{}},"request_id":"1"}),
+            )],
+        )
+        .await;
+        let begun = read(&mut reader).await;
+        let turn_id = &begun["result"]["structuredContent"]["state"]["begun"]["turn_id"];
+        assert!(turn_id.is_string(), "{begun}");
+        send(&mut writer, &[call(3, "desktop_observe", json!({}))]).await;
+        assert_eq!(
+            read(&mut reader).await["result"]["content"][1]["mimeType"],
+            "image/jpeg"
+        );
+        assert_eq!(control.status().await.unwrap().grant_owner, None);
+        send(
+            &mut writer,
+            &[call(
+                4,
+                "desktop_act",
+                json!({
+                    "request_id":"2",
+                    "action":{"hold":{"duration_ms":1000,"inputs":{"keys":{"keys":["a"]}}}}
+                }),
+            )],
+        )
+        .await;
+
+        timeout(Duration::from_millis(750), async {
+            while desktop.held_keys().is_empty() {
+                tokio::task::yield_now().await;
+            }
+            assert_eq!(desktop.held_keys(), ["a"]);
+            // An ordinary status request is already queued ahead of this lookup.
+            send(
+                &mut writer,
+                &[
+                    call(5, "session_status", json!({})),
+                    call(6, "session_status", json!({"get_result":"2"})),
+                ],
+            )
+            .await;
+            let lookup = read(&mut reader).await;
+            assert_eq!(lookup["id"], 6, "{lookup}");
+            let step: StepRef = serde_json::from_value(
+                lookup["result"]["structuredContent"]["state"]["in_flight"].clone(),
+            )
+            .unwrap();
+            assert_eq!(json!(step.origin.turn_id.to_string()), *turn_id);
+            let mut wrong = step.clone();
+            wrong.proposal_id += 1;
+            send(
+                &mut writer,
+                &[call(
+                    7,
+                    "desktop_act",
+                    json!({
+                        "request_id":"3","action":{"release":{"step":wrong}}
+                    }),
+                )],
+            )
+            .await;
+            let refused = read(&mut reader).await;
+            assert_eq!(refused["id"], 7);
+            assert_eq!(
+                refused["result"]["structuredContent"]["state"],
+                json!({"refused":"stale_context"})
+            );
+            assert_eq!(desktop.held_keys(), ["a"]);
+            assert_eq!(
+                control.status().await.unwrap().grant_owner,
+                Some(GrantOwner::Mcp)
+            );
+            send(
+                &mut writer,
+                &[call(
+                    8,
+                    "desktop_act",
+                    json!({
+                        "request_id":"4","action":{"release":{"step":step}}
+                    }),
+                )],
+            )
+            .await;
+            let released = read(&mut reader).await;
+            assert_eq!(released["id"], 8, "{released}");
+            assert_eq!(
+                released["result"]["structuredContent"]["state"],
+                "completed"
+            );
+            let held = read(&mut reader).await;
+            assert_eq!(held["id"], 4, "{held}");
+            assert_eq!(held["result"]["structuredContent"]["status"], "executed");
+            assert!(desktop.held_keys().is_empty());
+            let queued = read(&mut reader).await;
+            assert_eq!(queued["id"], 5, "{queued}");
+            assert!(queued["result"]["structuredContent"]["grant_owner"].is_null());
+        })
+        .await
+        .expect("scoped Release must settle before the 1000 ms Hold deadline");
+
+        send(
+            &mut writer,
+            &[call(
+                9,
+                "desktop_act",
+                json!({
+                    "request_id":"5","action":{"finish":{"turn_id":turn_id}}
+                }),
+            )],
+        )
+        .await;
+        assert_eq!(
+            read(&mut reader).await["result"]["structuredContent"]["state"],
+            "completed"
+        );
+        assert_eq!(control.status().await.unwrap().state, SessionState::Ready);
+        writer.shutdown().await.unwrap();
+        task.await.unwrap().unwrap();
+        if let Some(listener) = listener {
+            server.cancellation_token().cancel();
+            listener.await.unwrap().unwrap();
+        }
+        control.stop().await.unwrap();
+    }
 }
 
 #[tokio::test]
@@ -1432,6 +2480,7 @@ async fn headless_overlay_refuses_confirmation_gated_actions_without_entering_re
         overlay::Overlay,
         telemetry::JsonlLedger,
     };
+    let mut refusals = Vec::new();
     for remote in [false, true] {
         let io = Arc::new(Harness::default());
         let overlay: Arc<dyn Overlay> = Arc::new(NoopOverlay::new());
@@ -1466,12 +2515,16 @@ async fn headless_overlay_refuses_confirmation_gated_actions_without_entering_re
                 serde_json::from_slice(&out).unwrap()
             }
         };
-        let refused = request(call(
-            1,
-            "desktop_act",
-            json!({"action":{"key":{"chord":["Delete"]}}}),
-        ))
-        .await;
+        let refused = tokio::time::timeout(
+            Duration::from_secs(1),
+            request(call(
+                1,
+                "desktop_act",
+                json!({"action":{"key":{"chord":["Delete"]}}}),
+            )),
+        )
+        .await
+        .expect("confirmation_unavailable must be immediate");
         let refused = &refused["result"];
         assert_eq!(refused["isError"], true);
         assert_eq!(refused["structuredContent"]["status"], "failed");
@@ -1479,16 +2532,47 @@ async fn headless_overlay_refuses_confirmation_gated_actions_without_entering_re
             refused["structuredContent"]["reason"],
             ERR_REVIEW_UNAVAILABLE
         );
+        refusals.push(refused["structuredContent"].clone());
         let status = request(call(2, "session_status", json!({}))).await;
         let status = &status["result"]["structuredContent"];
         assert_eq!(status["state"], "ready");
         assert!(status["review_id"].is_null());
+        assert!(status["grant_owner"].is_null());
+        assert_eq!(status["host_capabilities"]["confirmation"], false);
+        assert!(io.applied.lock().unwrap().is_empty());
         let safe = request(call(3, "desktop_act", json!({"action":{"text":"safe"}}))).await;
         assert_eq!(safe["result"]["structuredContent"]["status"], "executed");
         assert_eq!(
             *io.applied.lock().unwrap(),
             [(1, Primitive::Text("safe".into()))]
         );
+        // Correlated requests must expose the same immediate refusal after
+        // observing, without a pending review or another desktop effect.
+        let requests = [
+            call(4, "desktop_observe", json!({})),
+            call(
+                5,
+                "desktop_act",
+                json!({"request_id":"1","action":{"key":{"chord":["Delete"]}}}),
+            ),
+            call(6, "session_status", json!({})),
+        ];
+        let scoped = tokio::time::timeout(Duration::from_secs(1), async {
+            if remote {
+                ipc_exchange(Arc::new(LocalIpcClient::new(&endpoint)), &requests).await
+            } else {
+                exchange(&control, &requests).await
+            }
+        })
+        .await
+        .expect("correlated confirmation refusal must be immediate");
+        assert_eq!(scoped[1]["result"]["isError"], true, "{}", scoped[1]);
+        refusals.push(scoped[1]["result"]["structuredContent"].clone());
+        let status = &scoped[2]["result"]["structuredContent"];
+        assert_eq!(status["state"], "ready");
+        assert!(status["review_id"].is_null());
+        assert!(status["grant_owner"].is_null());
+        assert_eq!(io.applied.lock().unwrap().len(), 1);
         if let Some(task) = task {
             server.cancellation_token().cancel();
             task.await.unwrap().unwrap();
@@ -1496,6 +2580,32 @@ async fn headless_overlay_refuses_confirmation_gated_actions_without_entering_re
             control.stop().await.unwrap();
         }
     }
+    let fields: Vec<_> = refusals
+        .iter()
+        .map(|data| {
+            json!({
+                "status":data["status"],
+                "code":data["code"],
+                "review_required":data["review_required"],
+                "executed":data["executed"],
+                "retryable":data["retryable"]
+            })
+        })
+        .collect();
+    assert_eq!(
+        fields,
+        vec![
+            json!({
+                "status":"failed",
+                "code":"confirmation_unavailable",
+                "review_required":true,
+                "executed":false,
+                "retryable":false
+            });
+            4
+        ],
+        "local/IPC legacy and correlated refusal payloads: {refusals:?}"
+    );
 }
 
 #[tokio::test]
@@ -1568,58 +2678,79 @@ async fn pointer_actions_map_a_point_in_the_observed_monitor_frame() {
 
 #[tokio::test]
 async fn mcp_rejects_return_observation_after_cropped_observe_until_full_observe() {
-    let io = Arc::new(Harness::default());
-    let control = io.start().await;
-    let target = json!({"point":{"x":0.25,"y":0.5}});
-    let replies = exchange(
-        &control,
-        &[
-            call(
-                1,
-                "desktop_observe",
-                json!({"roi":{"x":0,"y":10,"width":40,"height":20}}),
-            ),
-            call(
-                2,
-                "desktop_act",
-                json!({"action":{"move":{"target":target}},"return_observation":true}),
-            ),
-            call(3, "desktop_observe", json!({})),
-            call(
-                4,
-                "desktop_act",
-                json!({"action":{"move":{"target":target}},"return_observation":true}),
-            ),
-        ],
-    )
-    .await;
-    assert_eq!(
-        replies[0]["result"]["content"][1]["mimeType"], "image/jpeg",
-        "{}",
-        replies[0]
-    );
-    assert_eq!(
-        replies[1]["error"],
-        json!({
-            "code": -32602,
-            "message": "After a crop, omit return_observation and use desktop_observe with roi.",
-        })
-    );
-    assert!(replies[2]["result"]["content"][1]["mimeType"] == "image/jpeg");
-    assert_eq!(
-        replies[3]["result"]["content"][1]["mimeType"], "image/jpeg",
-        "{}",
-        replies[3]
-    );
-    let meta: Value =
-        serde_json::from_str(replies[3]["result"]["content"][0]["text"].as_str().unwrap()).unwrap();
-    assert_eq!(meta["status"], "executed");
-    assert_eq!(io.applied.lock().unwrap().len(), 1);
+    for remote in [false, true] {
+        for correlated in [false, true] {
+            let io = Arc::new(Harness::default());
+            let control = io.start().await;
+            let roi = json!({"x":0,"y":10,"width":40,"height":20});
+            let movement = |id| {
+                let mut args = json!({
+                    "action":{"move":{"target":{"point":{"x":0.25,"y":0.5}}}},
+                    "return_observation":true
+                });
+                if correlated {
+                    args["request_id"] = json!("1");
+                }
+                call(id, "desktop_act", args)
+            };
+            let replies = exchange_on(
+                &control,
+                remote,
+                &[
+                    call(1, "desktop_observe", json!({"roi":roi})),
+                    movement(2),
+                    call(
+                        3,
+                        "desktop_observe",
+                        json!({"roi":roi,"since_observation_id":1}),
+                    ),
+                    movement(4),
+                    call(5, "desktop_observe", json!({"include_image":true})),
+                    movement(6),
+                ],
+            )
+            .await;
+            assert_eq!(
+                replies[0]["result"]["content"][1]["mimeType"], "image/jpeg",
+                "{}",
+                replies[0]
+            );
+            assert_eq!(
+                replies[2]["result"]["structuredContent"]["status"],
+                "unchanged"
+            );
+            for reply in [&replies[1], &replies[3]] {
+                assert_eq!(
+                    reply["error"],
+                    json!({
+                        "code": -32602,
+                        "message": "After a crop, omit return_observation and use desktop_observe with roi.",
+                    })
+                );
+            }
+            assert_eq!(replies[4]["result"]["content"][1]["mimeType"], "image/jpeg");
+            assert_eq!(
+                replies[5]["result"]["content"][1]["mimeType"], "image/jpeg",
+                "{}",
+                replies[5]
+            );
+            let meta: Value =
+                serde_json::from_str(replies[5]["result"]["content"][0]["text"].as_str().unwrap())
+                    .unwrap();
+            assert_eq!(meta["status"], "executed");
+            assert_eq!(meta["observation"]["observation_id"], 4);
+            assert_eq!(meta["observation"]["width"], 64);
+            assert_eq!(meta["observation"]["height"], 48);
+            assert_eq!(io.applied.lock().unwrap().len(), 1);
+            assert_eq!(io.captures.load(Ordering::Relaxed), 4);
+            control.stop().await.unwrap();
+        }
+    }
 }
 
 #[tokio::test]
 async fn guide_mcp_keeps_annotations_on_the_drawn_monitor() {
-    use deskdive::overlay::OverlayShape;
+    use deskdive::overlay::{AnnotationLifecycle, AnnotationOwner, OverlayShape};
     let display = |id: &str, x, y, width, height| MonitorInfo {
         id: id.into(),
         bounds: Rect {
@@ -1632,57 +2763,210 @@ async fn guide_mcp_keeps_annotations_on_the_drawn_monitor() {
         primary: x == 0,
         work_area: None,
     };
-    let left = display("left", -1920, 237, 1920, 1200);
-    let main = display("main", 0, 0, 2560, 1440);
-    let desktop = FakeDesktop::with_monitors(vec![left.clone(), main]).unwrap();
-    let io = Arc::new(Recorder::default());
-    let control = io.start_with(Arc::new(desktop), io.io.clone()).await;
-    control
-        .set_execution_mode(ExecutionMode::Guide)
-        .await
-        .unwrap();
-    let draw = |id| {
-        call(
-            id,
-            "overlay_annotate",
-            json!({"shapes":[{"circle":{"center":{"x":0.5,"y":0.5},"radius_px":12.0}}]}),
-        )
-    };
-    let centers = || {
-        let (scene, _) = io.last();
-        scene
-            .shapes
-            .iter()
-            .map(|shape| {
-                let OverlayShape::Circle { center, .. } = shape else {
-                    panic!("expected circle")
-                };
-                center.to_pixel(scene.bounds).unwrap()
-            })
-            .collect::<Vec<_>>()
-    };
-    let replies = exchange(
-        &control,
-        &[
-            call(1, "desktop_observe", json!({"monitor_id":"left"})),
-            draw(2),
-        ],
-    )
-    .await;
-    assert_eq!(
-        replies[1]["result"]["structuredContent"]["status"],
-        "executed"
-    );
-    assert_eq!(io.last().0.bounds, left.bounds, "settled scene");
-    exchange(
-        &control,
-        &[call(3, "desktop_observe", json!({"monitor_id":"main"}))],
-    )
-    .await;
-    control.set_muted(true).await.unwrap();
-    assert_eq!(centers(), [(-960, 837)]);
-    exchange(&control, &[draw(4)]).await;
-    assert_eq!(centers(), [(-960, 837), (1280, 720)]);
+    for remote in [false, true] {
+        for correlated in [false, true] {
+            let left = display("left", -1920, 237, 1920, 1200);
+            let main = display("main", 0, 0, 2560, 1440);
+            let desktop =
+                Arc::new(FakeDesktop::with_monitors(vec![left.clone(), main.clone()]).unwrap());
+            let io = Arc::new(Recorder::default());
+            let control = io.start_with(desktop.clone(), io.io.clone()).await;
+            control
+                .set_execution_mode(ExecutionMode::Guide)
+                .await
+                .unwrap();
+            // Consecutive grant IDs detect even a briefly acquired and released Grant.
+            let grant = control
+                .acquire_grant(GrantOwner::Cli, None)
+                .await
+                .unwrap()
+                .unwrap();
+            control.release_grant(grant.id).await.unwrap();
+            let dir = tempfile::tempdir().unwrap();
+            let (server, ipc) = ipc_peer(&control, dir.path());
+            let listener =
+                remote.then(|| spawn_ipc_server(ipc.endpoint(), server.clone()).unwrap());
+            let host: Box<dyn Host> = if remote {
+                Box::new(IpcHost::new(ipc.clone()))
+            } else {
+                Box::new(LocalHost::new(control.clone()))
+            };
+            let dispatcher = Dispatcher::new(host.as_ref());
+            let requests = async |requests: &[Value]| {
+                if correlated {
+                    let mut replies = Vec::new();
+                    for request in requests {
+                        replies.push(dispatcher.dispatch(request.clone()).await.unwrap());
+                    }
+                    replies
+                } else if remote {
+                    ipc_exchange(ipc.clone(), requests).await
+                } else {
+                    exchange(&control, requests).await
+                }
+            };
+            let owner = if correlated {
+                let replies = requests(&[call(1, "session_status", json!({}))]).await;
+                AnnotationOwner::Client(serde_json::from_value(
+                    replies[0]["result"]["structuredContent"]["host_capabilities"]["client_scope"].clone(),
+                ).unwrap())
+            } else {
+                AnnotationOwner::Session
+            };
+            let begin = async |id: i64, request_id: &str| {
+                let replies = requests(&[call(
+                    id,
+                    "desktop_act",
+                    json!({
+                        "request_id":request_id, "action":{"begin_turn":{}}
+                    }),
+                )])
+                .await;
+                let turn =
+                    replies[0]["result"]["structuredContent"]["state"]["begun"]["turn_id"].clone();
+                assert!(turn.is_string(), "{replies:?}");
+                turn
+            };
+            let finish = async |id: i64, request_id: &str, turn: Value| {
+                let replies = requests(&[call(
+                    id,
+                    "desktop_act",
+                    json!({
+                        "request_id":request_id,"action":{"finish":{"turn_id":turn}}
+                    }),
+                )])
+                .await;
+                assert_eq!(
+                    replies[0]["result"]["structuredContent"]["state"],
+                    "completed"
+                );
+            };
+            let first_turn = if correlated {
+                Some(begin(2, "1").await)
+            } else {
+                None
+            };
+            let draw = |id, request_id, rectangle| {
+                let mut args =
+                    json!({"shapes":[{"circle":{"center":{"x":0.5,"y":0.5},"radius_px":12.0}}]});
+                if correlated {
+                    args["request_id"] = json!(request_id);
+                }
+                if rectangle {
+                    args["shapes"].as_array_mut().unwrap().push(json!({
+                        "normalized_rect":{"top_left":{"x":0.0,"y":0.0},"bottom_right":{"x":1.0,"y":1.0}}
+                    }));
+                }
+                call(id, "overlay_annotate", args)
+            };
+            let centers = || {
+                let (scene, _) = io.last();
+                scene
+                    .shapes
+                    .iter()
+                    .filter_map(|shape| match shape {
+                        OverlayShape::Circle { center, .. } => {
+                            Some(center.to_pixel(scene.bounds).unwrap())
+                        }
+                        _ => None,
+                    })
+                    .collect::<Vec<_>>()
+            };
+            let replies = requests(&[
+                call(3, "desktop_observe", json!({"monitor_id":"left"})),
+                draw(4, "2", false),
+            ])
+            .await;
+            assert_eq!(
+                replies[1]["result"]["structuredContent"]["status"], "executed",
+                "{}",
+                replies[1]
+            );
+            if let Some(turn) = first_turn {
+                finish(5, "3", turn).await;
+            }
+            let meta: Value =
+                serde_json::from_str(replies[0]["result"]["content"][0]["text"].as_str().unwrap())
+                    .unwrap();
+            let viewport: ObservationViewport =
+                serde_json::from_value(meta["viewport"].clone()).unwrap();
+            let (scene, context) = io.last();
+            assert_eq!(scene.bounds, left.bounds, "settled scene");
+            assert_eq!(scene.pill, PillState::Ready);
+            let layer = context.annotations.unwrap();
+            assert_eq!(layer.owner, owner);
+            assert_eq!(layer.source_bounds, left.bounds);
+            assert_eq!(layer.source_observation, Some(viewport.source));
+            assert_eq!(layer.topology_revision, Some(viewport.topology_revision));
+            assert_eq!(layer.lifecycle, AnnotationLifecycle::UntilCleared);
+            let before_motion = control.status().await.unwrap();
+            assert_eq!(before_motion.grant_owner, None);
+            desktop.inject_physical(InputKind::Motion { dx: 40.0, dy: 20.0 });
+            let observed =
+                requests(&[call(6, "desktop_observe", json!({"monitor_id":"main"}))]).await;
+            assert_eq!(
+                observed[0]["result"]["content"][1]["mimeType"],
+                "image/jpeg"
+            );
+            control.set_muted(true).await.unwrap();
+            assert_eq!(io.last().1.annotations.unwrap(), layer);
+            assert_eq!(centers(), [(-960, 837)]);
+            let after_motion = control.status().await.unwrap();
+            assert_eq!(after_motion.execution_epoch, before_motion.execution_epoch);
+            assert_eq!(after_motion.state, SessionState::Ready);
+
+            let second_turn = if correlated {
+                Some(begin(7, "4").await)
+            } else {
+                None
+            };
+            let drawn = requests(&[draw(8, "5", correlated)]).await;
+            assert_eq!(
+                drawn[0]["result"]["structuredContent"]["status"], "executed",
+                "{}",
+                drawn[0]
+            );
+            if let Some(turn) = second_turn {
+                finish(9, "6", turn).await;
+            }
+            assert_eq!(centers(), [(-960, 837), (1280, 720)]);
+            let (scene, context) = io.last();
+            let appended = context.annotations.unwrap();
+            assert_eq!(appended.owner, owner);
+            assert_eq!(appended.topology_revision, layer.topology_revision);
+            assert_eq!(appended.shapes, scene.shapes);
+            if correlated {
+                assert_eq!(appended.shapes.len(), 3);
+                assert_eq!(
+                    appended.shapes[2],
+                    OverlayShape::Box {
+                        bounds: main.bounds
+                    }
+                );
+            } else {
+                assert_eq!(appended.shapes.len(), 2);
+            }
+            assert!(desktop.recorded().is_empty());
+            assert_eq!(control.status().await.unwrap().grant_owner, None);
+            let next = control
+                .acquire_grant(GrantOwner::Cli, None)
+                .await
+                .unwrap()
+                .unwrap();
+            assert_eq!(
+                next.id.0,
+                grant.id.0 + 1,
+                "Guide must never acquire an execution Grant"
+            );
+            control.release_grant(next.id).await.unwrap();
+            dispatcher.retire().await;
+            if let Some(listener) = listener {
+                server.cancellation_token().cancel();
+                listener.await.unwrap().unwrap();
+            }
+            control.stop().await.unwrap();
+        }
+    }
 }
 
 type StandalonePipe = (

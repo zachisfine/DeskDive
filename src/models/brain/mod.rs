@@ -20,6 +20,106 @@ use std::sync::{Arc, LazyLock};
 use super::{Brain, BrainEvent, BrainInput, Ctx, Input, ModelError, Output, ProfileConfig};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ImagePrerequisite {
+    None,
+    AudioSent,
+    AudioOrTextSent,
+}
+
+impl ImagePrerequisite {
+    /// Only successful writes on the current session count.
+    pub fn satisfied(self, audio_sent: bool, text_sent: bool) -> bool {
+        match self {
+            Self::None => true,
+            Self::AudioSent => audio_sent,
+            Self::AudioOrTextSent => audio_sent || text_sent,
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ContinuationTrigger {
+    ToolResponse,
+    ResponseCreate,
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum UsageScope {
+    Live,
+    PerRequest,
+    Cumulative,
+    #[default]
+    Unknown,
+}
+
+/// Absent declarations confer no capabilities.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct InteractiveCapabilities {
+    pub audio_input: bool,
+    pub audio_output: bool,
+    pub vision: bool,
+    pub tools: bool,
+    pub max_image_size: Option<(u32, u32)>,
+    pub max_fps: Option<u8>,
+    pub image_prerequisite: Option<ImagePrerequisite>,
+    pub continuation: Option<ContinuationTrigger>,
+    pub cancellation: bool,
+    pub truncate: bool,
+    pub cumulative_ack: bool,
+    pub no_store: bool,
+    pub resume: bool,
+    pub usage: UsageScope,
+}
+
+impl InteractiveCapabilities {
+    pub fn image_ready(&self, audio_sent: bool, text_sent: bool) -> bool {
+        self.vision
+            && self
+                .image_prerequisite
+                .is_some_and(|p| p.satisfied(audio_sent, text_sent))
+    }
+
+    pub fn validate(
+        &self,
+        tools_required: bool,
+        strict_confirmed_playback: bool,
+        precision: super::PlaybackPrecision,
+    ) -> Result<(), ModelError> {
+        if tools_required && !self.tools {
+            return Err(ModelError::Config("Structured tools unavailable".into()));
+        }
+        if strict_confirmed_playback && precision != super::PlaybackPrecision::Confirmed {
+            return Err(ModelError::Config("Confirmed playback unavailable".into()));
+        }
+        Ok(())
+    }
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct NegotiatedSession {
+    pub capabilities: InteractiveCapabilities,
+    pub engine_session: Option<String>,
+}
+
+/// Check the final Responses body before the transport can upload any item.
+/// A request flag alone cannot establish endpoint support.
+pub fn verify_client_replay(
+    body: &serde_json::Value,
+    supports_store_false: bool,
+) -> Result<(), ModelError> {
+    if !supports_store_false
+        || body.get("store").and_then(serde_json::Value::as_bool) != Some(false)
+        || body.get("previous_response_id").is_some()
+        || body.get("conversation").is_some()
+    {
+        return Err(ModelError::Config(
+            "Client replay requires verified store:false".into(),
+        ));
+    }
+    Ok(())
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct PromptEpoch {
     pub connection_id: super::ConnectionId,
     pub prompt_epoch: history::EpochId,

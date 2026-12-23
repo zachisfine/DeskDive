@@ -1,3 +1,5 @@
+#[path = "../src/headless.rs"]
+mod headless;
 #[path = "control_support.rs"]
 pub mod support;
 
@@ -123,7 +125,7 @@ async fn unknown_focus_needs_explicit_confirmation_and_never_supplies_evidence()
     );
     assert!(parse("allow").is_err());
     assert_eq!(
-        Harness::default().text_entry_evidence().await.unwrap(),
+        headless::NoDisplay.text_entry_evidence().await.unwrap(),
         TextEntryEvidence::Unavailable
     );
 }
@@ -2648,6 +2650,12 @@ async fn physical_hold_sends_cues_only_during_a_live_conversation_and_retires_be
     assert!(
         matches!(&io.brain_inputs.lock().unwrap()[6], BrainInput::Pointing {cue, ..} if cue.point.is_none())
     );
-    assert_eq!(owner.status().await.unwrap().state, SessionState::Reviewing);
+    tokio::time::timeout(std::time::Duration::from_secs(2), async {
+        while owner.status().await.unwrap().state != SessionState::Reviewing {
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .unwrap();
     assert!(io.applied.lock().unwrap().is_empty());
 }

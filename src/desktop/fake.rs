@@ -55,7 +55,14 @@ impl FakeDesktop {
                 monitors,
                 desktop,
                 frame: RgbaImage::new(desktop.width, desktop.height),
-                active_window: None,
+                // Clear entry evidence must identify the captured foreground.
+                active_window: Some(WindowInfo {
+                    id: "fake".into(),
+                    title: String::new(),
+                    app: Some("Fake".into()),
+                    editable: None,
+                    bounds: None,
+                }),
                 windows: None,
                 pointer: (desktop.x, desktop.y),
                 buttons: [false; 2],
@@ -158,6 +165,9 @@ impl FakeDesktop {
 }
 
 impl Driver for FakeDesktop {
+    fn supports_bounded_hold(&self) -> bool {
+        true
+    }
     fn core(&self) -> &DesktopCore {
         &self.core
     }
@@ -179,8 +189,76 @@ impl Driver for FakeDesktop {
         Ok(image::imageops::crop_imm(&s.frame, x, y, bounds.width, bounds.height).to_image())
     }
 
-    fn active_window(&self) -> Result<Option<WindowInfo>, DesktopError> {
-        Ok(self.state.lock().unwrap().active_window.clone())
+    fn preflight_target<'a>(&'a self, target: &'a TargetBinding) -> BoxFuture<'a, CheckResult> {
+        Box::pin(async move {
+            let state = self.state.lock().unwrap();
+            let original = &target.evidence;
+            let Some(window) = &state.active_window else {
+                return if original.foreground.is_none() {
+                    CheckResult::Matched
+                } else {
+                    CheckResult::Changed
+                };
+            };
+            if original
+                .foreground
+                .as_ref()
+                .is_none_or(|w| w.id != window.id || w.app != window.app)
+                || original.geometry.map(|g| g.outer_bounds) != window.bounds
+            {
+                return CheckResult::Changed;
+            }
+            if original.geometry.is_none() || (target.anchor.is_some() && original.hit.is_none()) {
+                return CheckResult::Matched;
+            }
+            let sample = target.anchor.map(|anchor| viewport::ResolvedPoint {
+                anchor,
+                region: None,
+            });
+            target.check(
+                crate::surface::SurfaceKind::Native,
+                None,
+                original,
+                sample.as_ref(),
+            )
+        })
+    }
+
+    fn probe_app_exclusion(&self, _: Rect, apps: &[String]) -> AppCoverage {
+        let state = self.state.lock().unwrap();
+        let Some(visible) = &state.windows else {
+            return AppCoverage::Uncertain;
+        };
+        if visible.iter().any(|w| w.excluded(apps))
+            || state
+                .active_window
+                .as_ref()
+                .is_some_and(|w| semantic::app_excluded(apps, || w.app.as_deref()))
+        {
+            AppCoverage::Excluded
+        } else {
+            AppCoverage::Covered
+        }
+    }
+
+    fn active_window(
+        &self,
+        _: &[String],
+    ) -> Result<Option<(WindowInfo, WindowIdentity)>, DesktopError> {
+        Ok(self.state.lock().unwrap().active_window.clone().map(|w| {
+            let identity = WindowIdentity::from(&w);
+            (w, identity)
+        }))
+    }
+
+    fn hit_test(&self, point: (i32, i32), _: &WindowIdentity) -> Option<WindowIdentity> {
+        self.state
+            .lock()
+            .unwrap()
+            .active_window
+            .as_ref()
+            .filter(|w| w.bounds.is_some_and(|b| b.contains(point.0, point.1)))
+            .map(WindowIdentity::from)
     }
 
     fn pointer(&self) -> Result<Option<(i32, i32, bool, bool)>, DesktopError> {
@@ -231,6 +309,11 @@ impl Driver for FakeDesktop {
             self.key(&key, false)
         })
         .await
+    }
+
+    async fn text_entry_evidence(&self) -> Result<TextEntryEvidence, DesktopError> {
+        let window = self.active_window(&[])?.map(|(_, identity)| identity);
+        Ok(TextEntryEvidence::Clear.sampled_in(window))
     }
 
     fn input_events(&self) -> BoxStream<'static, Result<InputEvent, DesktopError>> {

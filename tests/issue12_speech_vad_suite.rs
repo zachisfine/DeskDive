@@ -39,6 +39,7 @@ async fn local_base() -> (Arc<dyn Speech>, TcpListener) {
         cache: None,
         timeout_secs: None,
         vision_max_edge: None,
+        ..Default::default()
     };
     (speech::build(&profile, None).unwrap(), listener)
 }

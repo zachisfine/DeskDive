@@ -214,7 +214,7 @@ impl CompositeCapture {
             }
             let g = geometry.reply()?;
 
-            let area = window_area(&g)?;
+            let area = windows::window_area(&g)?;
             if !gaps.iter().any(|gap| gap.intersect(&area).is_some()) {
                 continue;
             }
@@ -294,19 +294,6 @@ impl CompositeCapture {
 
         Ok(shape)
     }
-}
-
-fn window_area(g: &GetGeometryReply) -> XResult<IntRect> {
-    let border = u32::from(g.border_width);
-    let area = IntRect::from_xywh(
-        g.x.into(),
-        g.y.into(),
-        u32::from(g.width) + 2 * border,
-        u32::from(g.height) + 2 * border,
-    )
-    .ok_or("window bounds")?;
-
-    Ok(area)
 }
 
 fn property_id(property: &xproto::GetPropertyReply, kind: AtomEnum) -> XResult<u32> {

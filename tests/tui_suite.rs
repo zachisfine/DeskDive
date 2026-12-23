@@ -95,6 +95,7 @@ fn draw(app: &Console, w: u16, h: u16) -> String {
         "MissingEnv",
         "{count}",
         "{ms}",
+        "{application}",
     ] {
         assert!(!rendered.contains(banned), "{rendered}")
     }
@@ -163,8 +164,10 @@ fn history_record(id: uuid::Uuid, ms: u64) -> HistoryRecord {
 }
 fn connected(app: &mut Console, nonce: uuid::Uuid, revision: u64, locale: Locale) {
     let status = DaemonStatus {
+        prompt_report: true,
         still_export: None,
         session: ControlStatus {
+            supervision: None,
             state: SessionState::Ready,
             session_id: String::new(),
             generation_id: 0,
@@ -175,6 +178,7 @@ fn connected(app: &mut Console, nonce: uuid::Uuid, revision: u64, locale: Locale
             execution_epoch: Default::default(),
             grant_owner: None,
             pause_cause: None,
+            error_pause: false,
         },
         grant_owner: None,
         settings: RuntimeSettings {
@@ -339,6 +343,179 @@ fn terminal_matrix() {
 }
 
 #[test]
+fn hud_monitor_config_and_cli_override_are_independent_of_capture() {
+    use clap::Parser;
+    use deskdive::{cli::Cli, control::ControlConfig};
+
+    let (_dir, path, _) =
+        fixture("[control]\nmonitor_id='capture'\n[ui]\nhud_monitor='operator'\n");
+    let app = AppConfig::from_file(&path).unwrap();
+    assert_eq!(app.control.monitor_id.as_deref(), Some("capture"));
+    assert_eq!(app.ui.hud_monitor.as_deref(), Some("operator"));
+    let cli = Cli::try_parse_from(["deskdive", "--hud", "auto", "mcp"]).unwrap();
+    assert_eq!(cli.hud.as_deref(), Some("auto"));
+    assert_eq!(
+        cli.hud_options(&app).monitor_id.as_deref(),
+        Some("operator")
+    );
+    let override_cli = Cli::try_parse_from([
+        "deskdive",
+        "mcp",
+        "--hud-monitor",
+        "secondary",
+        "--hud=auto",
+    ])
+    .unwrap();
+    assert_eq!(
+        override_cli.hud_options(&app).monitor_id.as_deref(),
+        Some("secondary")
+    );
+    assert_eq!(
+        ControlConfig::from(&app).capture.monitor_id.as_deref(),
+        Some("capture")
+    );
+    let mut fallback = app.clone();
+    fallback.ui.hud_monitor = None;
+    assert_eq!(
+        cli.hud_options(&fallback).monitor_id.as_deref(),
+        Some("capture")
+    );
+    fallback.control.monitor_id = None;
+    assert_eq!(cli.hud_options(&fallback).monitor_id, None);
+    assert_eq!(
+        override_cli.hud_options(&fallback).monitor_id.as_deref(),
+        Some("secondary")
+    );
+    assert!(ControlConfig::from(&fallback).capture.monitor_id.is_none());
+    assert!(Cli::try_parse_from(["deskdive", "--hud-monitor=", "mcp"]).is_err());
+    assert!(Cli::try_parse_from(["deskdive", "--hud", "always", "mcp"]).is_err());
+    assert!(AppConfig::from_toml_str("version=1\n[ui]\nhud_monitor=' '").is_err());
+}
+
+#[test]
+fn live_supervision_discloses_hud_availability_and_acknowledged_frame_sharing_in_all_locales() {
+    use MsgKey::*;
+    use deskdive::{
+        control::{
+            HoldState, PolicyRestriction, SupervisionStatus, SurfaceKind,
+            policy::{ReviewReason, ReviewSource},
+        },
+        overlay::FrameTapState,
+    };
+    assert_eq!(MsgKey::ALL.len(), 446);
+    assert_eq!(
+        Locale::ALL.map(Locale::tag),
+        ["en", "zh-CN", "ja", "ko", "es", "pt-BR", "ru", "de"]
+    );
+    let (_dir, _path, mut app) = fixture("");
+    for locale in Locale::ALL {
+        connected(&mut app, uuid::Uuid::new_v4(), 1, locale);
+        let mut status = app.status.clone().unwrap();
+        let catalog = I18nCatalog::new(locale);
+        for ascii in [false, true] {
+            app.display.ascii = ascii;
+            let t = |key| {
+                if ascii {
+                    catalog.ascii_text(key)
+                } else {
+                    catalog.text(key)
+                }
+            };
+            for (visible, confirmation, frame_tap, expected) in [
+                (true, true, FrameTapState::Disabled, vec![]),
+                (true, true, FrameTapState::Available, vec![]),
+                (true, true, FrameTapState::Sharing, vec![FrameTapSharing]),
+                (true, true, FrameTapState::Revoked, vec![FrameTapRevoked]),
+                (
+                    false,
+                    false,
+                    FrameTapState::Revoked,
+                    vec![FrameTapRevoked, HudAutoHidden],
+                ),
+                (
+                    true,
+                    false,
+                    FrameTapState::Disabled,
+                    vec![ConfirmationUnavailable],
+                ),
+                (true, true, FrameTapState::Disabled, vec![]),
+            ] {
+                status.session.supervision = Some(SupervisionStatus {
+                    surface: SurfaceKind::Native,
+                    external_working: false,
+                    hold: HoldState::Free,
+                    hud_visible: visible,
+                    confirmation_available: confirmation,
+                    frame_tap,
+                    companion: Default::default(),
+                    companion_connected: false,
+                    speech_gate: None,
+                    policy_reason: None,
+                });
+                app.receive(&StatusCurrent, Ok(Status(status.clone())));
+                let text = draw(&app, 120, 32);
+                for key in [
+                    FrameTapSharing,
+                    FrameTapRevoked,
+                    HudAutoHidden,
+                    ConfirmationUnavailable,
+                ] {
+                    assert_eq!(
+                        text.lines().any(|line| line.trim() == t(key)),
+                        expected.contains(&key),
+                        "{locale:?}, {ascii}, {key:?}\n{text}"
+                    );
+                }
+                assert!(text.contains(t(RecOff)), "{text}");
+            }
+            let mut review = status.clone();
+            review.session.state = SessionState::Reviewing;
+            let reasons = [
+                (
+                    ReviewSource::EntryEvidence,
+                    ReviewReason::UnknownFocus,
+                    ReviewUnknownFocus,
+                ),
+                (
+                    ReviewSource::LocalPolicy,
+                    ReviewReason::ActionRestricted,
+                    PolicyReviewActionRestricted,
+                ),
+                (
+                    ReviewSource::ExternalEvaluator,
+                    ReviewReason::EvaluatorRequested,
+                    PolicyReviewEvaluatorRequested,
+                ),
+            ];
+            for (source, reason, expected) in reasons {
+                let details = review.session.supervision.as_mut().unwrap();
+                details.policy_reason = Some(PolicyRestriction::RequireReview { source, reason });
+                assert_eq!(details.messages().next(), Some(expected));
+                app.receive(&StatusCurrent, Ok(Status(review.clone())));
+                let text = draw(&app, 120, 32);
+                assert_eq!(
+                    text.lines()
+                        .filter(|line| line.trim() == t(StatusReviewing))
+                        .count(),
+                    1
+                );
+                for (_, _, key) in reasons {
+                    let label = t(key).replace(
+                        "{application}",
+                        &format!("[{}]", t(DoctorDetailUnavailable)),
+                    );
+                    assert_eq!(
+                        text.lines().any(|line| line.trim() == label),
+                        key == expected,
+                        "{locale:?}, {ascii}, {reason:?}, {key:?}\n{text}"
+                    );
+                }
+            }
+        }
+    }
+}
+
+#[test]
 fn german_models_keeps_the_api_key_status_inline_in_wide_panes() {
     let (_dir, _path, mut app) = fixture(
         "[providers.shared]\nkind='openai-compat'\nendpoint='http://127.0.0.1:18999/v1'\napi_key_env='DESKDIVE_TUI_SUITE_MISSING'\n",
@@ -410,10 +587,19 @@ fn live_pause_reasons_follow_the_current_session_only() {
             data.session.pause_cause = cause;
             app.receive(&StatusCurrent, Ok(Status(data.clone())));
             let text = draw(&app, 60, 24);
-            assert_eq!(text.matches(t(StatusPaused)).count(), 1);
+            let key = if cause.is_some() {
+                StatusPaused
+            } else {
+                StatusPausedShort
+            };
+            assert_eq!(text.matches(t(key)).count(), 1);
             assert!(!text.contains(t(ReviewEntryBlocked)));
             assert_eq!(app.handle(Char('r')), Action::Request(IpcRequest::Resume));
         }
+        data.session.error_pause = true;
+        app.receive(&StatusCurrent, Ok(Status(data.clone())));
+        assert!(draw(&app, 79, 24).contains(t(StatusPausedError)));
+        data.session.error_pause = false;
     }
     data.session.state = SessionState::Ready;
     data.session.pause_cause = Some(PauseCause::Review(Expired));

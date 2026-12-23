@@ -138,6 +138,10 @@ impl BlockRun {
         )
     }
 
+    pub fn index(&self) -> u8 {
+        (self.total - self.remaining.len() - 1) as u8
+    }
+
     pub fn observation_id(&self) -> Option<u64> {
         self.observation_id
     }

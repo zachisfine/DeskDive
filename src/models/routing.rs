@@ -1,5 +1,5 @@
 //! Resolve only active profiles. The parsed configuration never owns an API key.
-use std::{collections::BTreeMap, env, fmt, fs, path::Path, sync::Arc, time::Duration};
+use std::{collections::BTreeMap, env, fs, path::Path, sync::Arc, time::Duration};
 
 use futures::{FutureExt, future::BoxFuture};
 use url::Url;
@@ -17,6 +17,7 @@ use super::{
     motor, speech, verify, wire,
 };
 pub use super::{ProfileConfig, Routes, RoutingConfig};
+use crate::config::SecretValue;
 
 /// Local observations, direct coordinates and OS checks work without credentials.
 impl Default for RoutingConfig {
@@ -117,14 +118,6 @@ fn validate(profile: &ProfileConfig) -> Result<(), ModelError> {
     Ok(())
 }
 
-struct Secret(String);
-
-impl fmt::Debug for Secret {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.write_str("[REDACTED]")
-    }
-}
-
 impl ProfileConfig {
     fn new(adapter: &str) -> Self {
         Self {
@@ -137,6 +130,7 @@ impl ProfileConfig {
             cache: None,
             timeout_secs: None,
             vision_max_edge: None,
+            ..Default::default()
         }
     }
 
@@ -286,19 +280,18 @@ pub async fn authenticate_realtime(
     handshake(&provider.profile(), key.expose()).await.is_ok()
 }
 
-fn secret(variable: &str) -> Option<Secret> {
+fn secret(variable: &str) -> Option<SecretValue> {
     env::var(variable)
         .ok()
-        .filter(|s| !s.trim().is_empty())
+        .map(SecretValue::new)
+        .filter(|s| !s.expose().trim().is_empty())
         .or_else(|| {
             let home = env::home_dir()?;
             crate::config::EnvFileStore::new(home.join(".config/deskdive/env"))
                 .lookup(variable)
                 .ok()
                 .flatten()
-                .map(|s| s.expose().to_owned())
         })
-        .map(Secret)
 }
 
 pub fn credential_present(variable: &str) -> bool {
@@ -317,7 +310,7 @@ pub async fn endpoint_reachable(url: &Url) -> bool {
     )
 }
 
-fn resolve_key(name: &str, profile: &ProfileConfig) -> Result<Option<Secret>, ModelError> {
+fn resolve_key(name: &str, profile: &ProfileConfig) -> Result<Option<SecretValue>, ModelError> {
     let Some(variable) = profile.credential_env() else {
         return Ok(None);
     };
@@ -350,6 +343,9 @@ struct RoutedBrain {
 }
 
 impl Brain for RoutedBrain {
+    fn check_memory_reload(&self) -> Result<(), crate::models::ModelError> {
+        self.client.check_memory_reload()
+    }
     fn supports_pointing(&self) -> bool {
         self.client.supports_pointing()
     }
@@ -373,7 +369,7 @@ impl Brain for RoutedBrain {
 
 struct Selected {
     profile: ProfileConfig,
-    key: Option<Secret>,
+    key: Option<SecretValue>,
     gateway: Option<Arc<aggregate::Gateway>>,
     billing: Billing,
     vision: brain::Vision,
@@ -418,7 +414,7 @@ impl Selected {
     }
 
     fn key(&self) -> Option<&str> {
-        self.key.as_ref().map(|key| key.0.as_str())
+        self.key.as_ref().map(SecretValue::expose)
     }
 
     fn chat_wire(&self) -> Result<(Protocol, Transport), ModelError> {
@@ -491,10 +487,11 @@ pub fn build_models(config: &RoutingConfig) -> Result<ModelBundle, ModelError> {
         validate(&profile)?;
         let key = resolve_key(name, &profile)?;
         let gateway = if profile.adapter == "aggregate" {
-            Some(aggregate::Gateway::new(
+            Some(aggregate::Gateway::build_with_lifecycle(
                 &profile,
-                key.as_ref().map(|k| k.0.as_str()),
+                key.as_ref().map(SecretValue::expose),
                 Billing::default(),
+                profile.lifecycle.unwrap_or_default(),
             )?)
         } else {
             None
@@ -604,19 +601,17 @@ impl super::RoutePlan {
             }
             .into();
             validate(&profile)?;
-            let key = store
-                .resolve(&provider)?
-                .0
-                .map(|s| Secret(s.expose().to_owned()));
+            let (key, _) = store.resolve(&provider)?;
             let billing = billing_for(route);
             let gateway = if route.protocol == WireProtocol::Aggregate {
                 if let Some((_, gateway)) = gateways.iter().find(|(r, _)| r.same_wire(route)) {
                     Some(gateway.clone())
                 } else {
-                    let gateway = aggregate::Gateway::new(
+                    let gateway = aggregate::Gateway::build_with_lifecycle(
                         &profile,
-                        key.as_ref().map(|s| s.0.as_str()),
+                        key.as_ref().map(SecretValue::expose),
                         billing.clone(),
+                        profile.lifecycle.unwrap_or_default(),
                     )?;
                     gateways.push((route, gateway.clone()));
                     Some(gateway)
@@ -735,7 +730,7 @@ fn assemble_bundle(
         _ => brain::MotorMode::Unspecified,
     };
     let speech: Arc<dyn super::Speech> = match &speech_route.gateway {
-        Some(g) => g.clone(),
+        Some(g) => speech::with_voice_gate(g.clone()),
         None if speech_profile.adapter == brain_profile.adapter
             && matches!(
                 speech_profile.adapter.as_str(),
@@ -751,7 +746,7 @@ fn assemble_bundle(
             if !same_route {
                 return Err(ModelError::Config("Gemini Live or Realtime speech and brain must use the same endpoint and model. Select passthrough for microphone input.".into()));
             }
-            Arc::new(speech::Passthrough)
+            speech::with_voice_gate(Arc::new(speech::Passthrough))
         }
         None => speech::bind(
             &speech_profile,
@@ -859,6 +854,9 @@ mod tests {
 
     #[test]
     fn resolved_credentials_are_redacted() {
-        assert_eq!(format!("{:?}", Secret("hidden".into())), "[REDACTED]");
+        let mut selected = Selected::builtin("disabled");
+        selected.key = Some(SecretValue::new("hidden"));
+        assert_eq!(selected.key(), Some("hidden"));
+        assert_eq!(format!("{:?}", selected.key), "Some([REDACTED])");
     }
 }

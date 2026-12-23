@@ -124,6 +124,7 @@ enum Command {
     Replay(HistorySteps),
     CancelReplay,
     ClearTrusted(u64),
+    FrameTap(FrameTapState),
     Present(Scene, Option<HudContext>),
     Reserved(PresentationTicket, Scene, HudContext),
     Finish(Scene, HudContext),
@@ -153,12 +154,21 @@ struct Shared {
     actions: PanelEvents,
     wake_pending: Arc<std::sync::atomic::AtomicBool>,
     notice_hidden: Arc<std::sync::atomic::AtomicBool>,
+    tap_connection: Arc<Mutex<Option<crate::surface::LocalConnection>>>,
     slot: PresentationSlot,
     trusted: Arc<Mutex<Option<TrustedPresentation>>>,
     minimum_generation: Arc<AtomicU64>,
     feedback: Arc<Mutex<FeedbackInbox>>,
     trail: Arc<Mutex<MotionTrail>>,
     diagnostics: Arc<Mutex<Option<(f32, CaptureStrategy)>>>,
+}
+
+impl Shared {
+    fn revoke_tap(&self) {
+        if let Some(connection) = self.tap_connection.lock().unwrap().take() {
+            connection.revoke();
+        }
+    }
 }
 
 pub struct NativeOverlay {
@@ -168,6 +178,12 @@ pub struct NativeOverlay {
     waker: Option<Arc<dyn Fn() + Send + Sync>>,
     supports_confirmation: bool,
     worker: Option<thread::JoinHandle<()>>,
+}
+
+impl OverlayError {
+    pub(super) fn sharing_unavailable() -> Self {
+        Self::Unavailable("Sharing indicator unavailable".into())
+    }
 }
 
 fn closed() -> OverlayError {
@@ -341,6 +357,7 @@ impl NativeOverlay {
                         }
                     }
                 }
+                hud.shared.revoke_tap();
                 hud.shared.notice_hidden.store(true, Ordering::Release);
                 let _ = hud.windows.set_editing(false);
             })
@@ -423,11 +440,19 @@ impl Overlay for NativeOverlay {
     }
 
     fn supports_confirmation(&self) -> bool {
-        self.supports_confirmation
+        self.supports_confirmation && self.is_visible_surface()
     }
 
     fn is_visible_surface(&self) -> bool {
         !self.shared.notice_hidden.load(Ordering::Acquire)
+    }
+
+    fn bind_frame_tap(&self, connection: crate::surface::LocalConnection) {
+        *self.shared.tap_connection.lock().unwrap() = Some(connection);
+    }
+
+    fn set_frame_tap(&self, state: FrameTapState) -> BoxFuture<'_, ResultOf<()>> {
+        self.request(Command::FrameTap(state))
     }
 
     fn toggle_quick_panel(&self) {
@@ -544,6 +569,12 @@ struct Hud<S> {
     marked: Option<ImeEdit>,
     shared: Shared,
     context: HudContext,
+    pointing_source: Option<Rect>,
+    // Explicit tap commands outlive ordinary Owner status refreshes.
+    tap: Option<FrameTapState>,
+    cleared: Option<Arc<AnnotationLayer>>,
+    topology: u64,
+    topology_stale: bool,
     animation: Animation,
     expanding_since: Option<Instant>,
     replay: Option<VisualReplay>,
@@ -620,6 +651,11 @@ impl<S: Surfaces> Hud<S> {
             options,
             shared,
             context: HudContext::default(),
+            pointing_source: None,
+            tap: None,
+            cleared: None,
+            topology: 0,
+            topology_stale: false,
             animation: Animation::default(),
             expanding_since: None,
             replay: None,
@@ -636,6 +672,45 @@ impl<S: Surfaces> Hud<S> {
             deferred: false,
             captures: vec![],
         }
+    }
+
+    fn bind_scene(&mut self, mut scene: Scene, mut context: HudContext) -> Scene {
+        self.pointing_source = context.pointing_cue.map(|_| scene.bounds);
+        if !context.allows_sharing(&scene.pill)
+            || matches!(
+                context.frame_tap,
+                FrameTapState::Revoked | FrameTapState::Available
+            )
+        {
+            self.tap = self.tap.map(|_| FrameTapState::Revoked);
+            if context.sharing() {
+                context.frame_tap = FrameTapState::Revoked;
+            }
+        } else if let Some(state) = self.tap {
+            context.frame_tap = state;
+        }
+        if let Some(layer) = &context.annotations {
+            scene.apply_layer(layer);
+            if let Some(cleared) = &self.cleared {
+                // The Owner may resend the same layer, or append to its prefix.
+                if cleared.owner == layer.owner
+                    && cleared.lifecycle == layer.lifecycle
+                    && cleared.topology_revision == layer.topology_revision
+                    && cleared.source_bounds == layer.source_bounds
+                    && (cleared.source_observation == layer.source_observation
+                        || scene.shapes.len() > cleared.shapes.len())
+                    && scene.shapes.starts_with(&cleared.shapes)
+                {
+                    scene.shapes.drain(..cleared.shapes.len());
+                } else {
+                    self.cleared = None;
+                }
+            }
+        } else if context.presentation == HudPresentation::None {
+            self.cleared = None;
+        }
+        self.context = context;
+        scene
     }
 
     fn present_context(&mut self, scene: Scene, context: Option<HudContext>) -> ResultOf<()> {
@@ -701,7 +776,7 @@ impl<S: Surfaces> Hud<S> {
         {
             self.replay = None;
         }
-        self.context = context;
+        let scene = self.bind_scene(scene, context);
         if let Err(error) = self.present(scene, true) {
             if exclusive {
                 // Discard the retained frame before releasing the ticket. A
@@ -727,6 +802,31 @@ impl<S: Surfaces> Hud<S> {
     fn request(&mut self, command: Command) -> ResultOf<()> {
         match command {
             Command::Wake => Ok(()),
+            Command::FrameTap(state) => {
+                if state == FrameTapState::Sharing
+                    && (self.hidden != 0
+                        || self
+                            .scene
+                            .as_ref()
+                            .is_some_and(|scene| !self.context.allows_sharing(&scene.pill)))
+                {
+                    return Err(OverlayError::sharing_unavailable());
+                }
+                // Acquire initial geometry before retaining a Sharing request.
+                let scene = match self.scene.clone() {
+                    Some(scene) => scene,
+                    None if state == FrameTapState::Sharing => self.ready_scene()?,
+                    None => return Ok(()),
+                };
+                self.tap = Some(state);
+                self.context.frame_tap = state;
+                if !self.context.sharing() && !self.chrome.sharing {
+                    return Ok(());
+                }
+                // Each explicit activation needs a fresh visibility barrier.
+                self.chrome.sharing = false;
+                self.present(scene, false)
+            }
             Command::SkinReady => {
                 if self.chrome.loaded() {
                     self.redraw_chrome()?;
@@ -829,16 +929,7 @@ impl<S: Surfaces> Hud<S> {
                     ));
                 }
                 if self.scene.is_none() {
-                    self.live = true;
-                    self.present(
-                        Scene {
-                            revision: 0,
-                            bounds: self.windows.workspace()?,
-                            shapes: vec![],
-                            pill: PillState::Ready,
-                        },
-                        true,
-                    )?;
+                    self.present_ready()?;
                 }
                 let replay = VisualReplay::new(
                     steps,
@@ -888,7 +979,7 @@ impl<S: Surfaces> Hud<S> {
                 self.shared.slot.dismiss(None);
                 Ok(())
             }
-            Command::Finish(scene, context) => {
+            Command::Finish(scene, mut context) => {
                 self.retired = false;
                 self.replay = None;
                 self.accept_pending(self.context.generation_id);
@@ -898,7 +989,10 @@ impl<S: Surfaces> Hud<S> {
                     .lock()
                     .unwrap()
                     .drain(context.generation_id);
-                self.context = context;
+                if context.annotations.is_none() && scene.shapes.is_empty() {
+                    context.annotations = self.context.annotations.clone();
+                }
+                let scene = self.bind_scene(scene, context);
                 self.present(scene, true)?;
                 *self.shared.trusted.lock().unwrap() = None;
                 self.shared.slot.dismiss(None);
@@ -957,6 +1051,7 @@ impl<S: Surfaces> Hud<S> {
             self.pending_remap = true;
             if !visible {
                 self.pill_presented_instant = None;
+                self.shared.revoke_tap();
                 self.shared.notice_hidden.store(true, Ordering::Release);
                 self.windows.review_scroll_hit(None);
             }
@@ -1053,6 +1148,9 @@ impl<S: Surfaces> Hud<S> {
             self.chrome.resolved_style(self.options.style) == HudStyle::TrayOnly,
             Ordering::Release,
         );
+        if self.shared.notice_hidden.load(Ordering::Acquire) {
+            self.shared.revoke_tap();
+        }
         let hit = if self.retired {
             None
         } else {
@@ -1144,7 +1242,7 @@ impl<S: Surfaces> Hud<S> {
         repaint
     }
 
-    fn layout(&mut self, scene: &Scene) -> ResultOf<PillLayout> {
+    fn layout(&mut self, scene: &Scene, workspace: Rect) -> ResultOf<PillLayout> {
         let mut displays = self.windows.displays()?;
         for m in &mut displays {
             m.scale_factor = match self.options.scale {
@@ -1155,10 +1253,25 @@ impl<S: Surfaces> Hud<S> {
         displays
             .sort_by(|a, b| (a.bounds.x, a.bounds.y, &a.id).cmp(&(b.bounds.x, b.bounds.y, &b.id)));
         if displays != self.renderer.displays {
+            // A dock or taskbar change alone does not invalidate source pixels.
+            self.topology_stale |= !self.renderer.displays.is_empty()
+                && !displays.iter().map(|m| (&m.id, m.bounds)).eq(self
+                    .renderer
+                    .displays
+                    .iter()
+                    .map(|m| (&m.id, m.bounds)));
             self.pill_presented_instant = None;
             self.chrome.cancel_drag();
             self.replay = None;
             self.canvas = None;
+        }
+        // Revision numbers belong to the Owner. A local output change invalidates
+        // the old binding until the Owner supplies a newer revision.
+        if let Some(revision) = self.context.source_topology()
+            && revision > self.topology
+        {
+            self.topology = revision;
+            self.topology_stale = false;
         }
         let chosen = self
             .options
@@ -1170,7 +1283,7 @@ impl<S: Surfaces> Hud<S> {
             .cloned()
             .unwrap_or(crate::desktop::MonitorInfo {
                 id: String::new(),
-                bounds: self.workspace,
+                bounds: workspace,
                 scale_factor: 1.0,
                 primary: true,
                 work_area: None,
@@ -1187,7 +1300,12 @@ impl<S: Surfaces> Hud<S> {
             PillState::Paused => self
                 .context
                 .pause_cause
-                .map(crate::control::PauseCause::message_key),
+                .map(crate::control::PauseCause::message_key)
+                .or_else(|| {
+                    self.context
+                        .error_pause
+                        .then_some(crate::i18n::MsgKey::StatusPausedError)
+                }),
             PillState::Running => self.context.notice,
             _ => None,
         };
@@ -1205,19 +1323,55 @@ impl<S: Surfaces> Hud<S> {
         let face = layout(notice);
         // A long explanation must not cost the operator the Resume target.
         if scene.pill == PillState::Paused && notice.is_some() && face.resume.is_none() {
+            if self.context.error_pause && self.context.pause_cause.is_none() {
+                let compact = layout(Some(crate::i18n::MsgKey::StatusPausedErrorShort));
+                if compact.resume.is_some() {
+                    return Ok(compact);
+                }
+            }
             return Ok(layout(None));
         }
         Ok(face)
     }
 
     fn present(&mut self, scene: Scene, authoritative: bool) -> ResultOf<()> {
+        let sharing = self.context.sharing();
+        let activating = sharing && !self.chrome.sharing;
+        if activating && self.hidden != 0 {
+            self.context.frame_tap = FrameTapState::Revoked;
+            return Err(OverlayError::sharing_unavailable());
+        }
+        self.chrome.sharing = sharing;
+        let result = self.draw_scene(scene, authoritative).and_then(|()| {
+            if activating {
+                self.windows.confirm_pill_visible()?;
+            }
+            Ok(())
+        });
+        if result.is_err() || !sharing && self.tap == Some(FrameTapState::Revoked) {
+            self.shared.revoke_tap();
+        }
+        if sharing && result.is_err() {
+            // A failed map or barrier must never leave LIVE queued for a retry.
+            self.tap = self.tap.map(|_| FrameTapState::Revoked);
+            self.context.frame_tap = FrameTapState::Revoked;
+            self.chrome.sharing = false;
+            if let Some(scene) = self.scene.clone() {
+                let _ = self.draw_scene(scene, false);
+            }
+        }
+        result
+    }
+
+    fn draw_scene(&mut self, scene: Scene, authoritative: bool) -> ResultOf<()> {
         let workspace = self.windows.workspace()?;
-        let mut layout = self.layout(&scene)?;
+        let mut layout = self.layout(&scene, workspace)?;
         self.windows.review_scroll_hit(None);
         self.chrome.invalidate();
         let mut options = self.options.clone();
         if layout.notice.is_some()
-            || (scene.pill == PillState::Paused && self.context.pause_cause.is_some())
+            || (scene.pill == PillState::Paused
+                && (self.context.pause_cause.is_some() || self.context.error_pause))
         {
             options.style = HudStyle::Pill;
         }
@@ -1359,15 +1513,35 @@ impl<S: Surfaces> Hud<S> {
         } else if !self.retired {
             self.shared.trail.lock().unwrap().paint(now, &mut cues);
         }
-        // The local canvas is updated after splitting off passive annotations.
+        // A physical hold wins, including when an old hint points at a
+        // different output. The Pill's dock never supplies cue coordinates.
+        let recording = &self.chrome.model.recording;
+        let captures_canvas = recording.is_active()
+            && recording.include_hud
+            && !(cfg!(windows) && self.windows.capture_excluded().unwrap_or(false));
         if !self.retired
             && *state == PillState::Running
-            && self.context.presentation == HudPresentation::None
-            && let Some(point) = self.context.pointing_cue
+            && !captures_canvas
+            && let Some((display, bounds)) = if let Some(bounds) = self.pointing_source {
+                Some(("", bounds))
+            } else {
+                self.context
+                    .pointer_hint
+                    .as_ref()
+                    .filter(|_| !self.topology_stale)
+                    .and_then(|hint| {
+                        self.renderer
+                            .displays
+                            .iter()
+                            .find(|d| d.id == hint.display_id)
+                    })
+                    .map(|d| (d.id.as_str(), d.bounds))
+            }
+            && let Some(point) = self.context.pointing_ring(display, bounds, self.topology)
         {
             cues.pointing = Some(
                 point
-                    .to_pixel(scene.bounds)
+                    .to_pixel(bounds)
                     .map_err(|e| OverlayError::Backend(e.to_string()))?,
             );
         }
@@ -1512,6 +1686,9 @@ impl<S: Surfaces> Hud<S> {
             if let Err(error) = self.windows.draw_with_annotations(
                 DrawUpdate {
                     canvas: (full || !damage.is_empty()).then_some(&canvas.pixels),
+                    #[cfg(windows)]
+                    recording_canvas: (full || !damage.is_empty())
+                        .then(|| canvas.recording_pixels()),
                     damage: (!full).then_some(&damage),
                     workspace: self.workspace,
                     pill_bounds: layout.bounds,
@@ -1588,6 +1765,10 @@ impl<S: Surfaces> Hud<S> {
         }
         match event {
             OverlayEvent::StopClicked => {
+                if self.context.sharing() {
+                    self.tap = Some(FrameTapState::Revoked);
+                    self.context.frame_tap = FrameTapState::Revoked;
+                }
                 if self.replay.take().is_some() {
                     self.deferred = true;
                 }
@@ -1924,7 +2105,24 @@ impl<S: Surfaces> Hud<S> {
             prior.drained = true;
         }
         self.prior_stops.retain(|p| !p.drained || now < p.expires);
-        if redraw {
+        if !redraw
+            && self.hover_enabled()
+            && let Some(layer) = &self.context.annotations
+            && let Some(cursor) = layer.hover_point(
+                self.windows.pointer_position().ok().flatten(),
+                self.topology,
+            )
+            && let Some(scene) = &self.scene
+            && self.canvas.as_ref().is_some_and(|canvas| {
+                canvas.annotation_hit(self.passive.as_ref(), scene, self.workspace, cursor)
+            })
+        {
+            self.cleared = Some(layer.clone());
+            let mut scene = scene.clone();
+            scene.shapes.clear();
+            return self.present(scene, false);
+        }
+        if redraw || self.chrome.sharing != self.context.sharing() {
             return self.present(self.scene.clone().unwrap(), false);
         }
         if self.hidden != 0 {
@@ -1934,14 +2132,19 @@ impl<S: Surfaces> Hud<S> {
         self.refresh(now, state, countdown, repaint)
     }
 
-    fn present_ready(&mut self) -> ResultOf<()> {
-        let scene = Scene {
+    fn ready_scene(&mut self) -> ResultOf<Scene> {
+        let bounds = self.windows.workspace()?;
+        self.live = true;
+        Ok(Scene {
             revision: 0,
-            bounds: self.windows.workspace()?,
+            bounds,
             shapes: vec![],
             pill: PillState::Ready,
-        };
-        self.live = true;
+        })
+    }
+
+    fn present_ready(&mut self) -> ResultOf<()> {
+        let scene = self.ready_scene()?;
         self.present(scene, true)
     }
 
@@ -1964,6 +2167,23 @@ impl<S: Surfaces> Hud<S> {
         }
         self.paint(Instant::now(), true, false)?;
         self.acknowledge_layout()
+    }
+
+    fn hover_enabled(&self) -> bool {
+        self.mapped
+            && self.hidden == 0
+            && !self.deferred
+            && !self.topology_stale
+            && self.replay.is_none()
+            && self.context.presentation == HudPresentation::None
+            && self.context.annotations.as_ref().is_some_and(|layer| {
+                layer.lifecycle == AnnotationLifecycle::ClearOnHover
+                    && layer.topology_revision == Some(self.topology)
+            })
+            && self.scene.as_ref().is_some_and(|scene| {
+                !scene.shapes.is_empty()
+                    && !matches!(scene.pill, PillState::Reviewing(_) | PillState::Terminated)
+            })
     }
 
     fn wait_duration(&self, now: Instant) -> Option<Duration> {
@@ -1994,6 +2214,9 @@ impl<S: Surfaces> Hud<S> {
             );
         }
         if self.hidden == 0 {
+            if self.hover_enabled() {
+                until(now + FRAME);
+            }
             if self.pending_remap || self.deferred {
                 until(now + FRAME);
             }
@@ -2067,14 +2290,12 @@ impl<S: Surfaces> Hud<S> {
             self.deferred = false;
             self.countdown = countdown;
         }
-        if self.pending_remap
-            && let Err(error) = self.set_mapped(true)
-        {
+        if self.pending_remap && self.set_mapped(true).is_err() {
             // A transient map failure must not terminate the polling worker.
-            tracing::debug!(%error, "HUD remap still pending");
+            tracing::debug!("HUD remap still pending");
         }
-        if let Err(error) = self.acknowledge_layout() {
-            tracing::debug!(%error, "HUD presentation acknowledgement still pending");
+        if self.acknowledge_layout().is_err() {
+            tracing::debug!("HUD presentation acknowledgement still pending");
         }
         Ok(())
     }

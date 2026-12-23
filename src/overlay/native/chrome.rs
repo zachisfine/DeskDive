@@ -2,6 +2,16 @@ use super::*;
 use crate::i18n::MsgKey;
 use companion::{CompanionSurface, Helmet, Motion, SkinCatalog, SkinLoadOutcome, SkinWorker};
 
+impl HudContext {
+    pub(in crate::overlay) fn allows_sharing(&self, state: &PillState) -> bool {
+        self.presentation == HudPresentation::None
+            && !matches!(
+                state,
+                PillState::Paused | PillState::Terminated | PillState::Reviewing(_)
+            )
+    }
+}
+
 struct Drag {
     start: (i32, i32),
     grab: (i32, i32),
@@ -14,6 +24,7 @@ struct Drag {
 #[derive(Default)]
 pub(in crate::overlay) struct Chrome {
     pub compact: bool,
+    pub sharing: bool,
     visible: bool,
     pub tray: TrayAvailability,
     pub open: bool,
@@ -220,9 +231,8 @@ impl Chrome {
     }
 
     pub fn resolved_style(&self, style: HudStyle) -> HudStyle {
-        // A hidden tray-only surface or a tucked helmet cannot convey REC.
-        // Remember the configured style for the instant recording ends.
-        if self.model.recording.is_active() {
+        // A hidden tray or tucked helmet cannot convey a persistent indicator.
+        if self.sharing || self.model.recording.is_active() {
             return HudStyle::Pill;
         }
         self.tray.resolved_style(style, self.panel.last_visible)
@@ -254,8 +264,9 @@ impl Chrome {
         layout: &mut PillLayout,
     ) {
         self.remember_style(options.style);
+        layout.sharing = self.sharing;
         layout.update_recording(&self.model.recording);
-        if layout.recording.is_some() {
+        if self.sharing || layout.recording.is_some() {
             layout.reserve_recording(state);
         }
         let compact = self.uses_companion(state, presentation, live, options);

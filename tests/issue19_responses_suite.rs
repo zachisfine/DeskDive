@@ -68,6 +68,7 @@ async fn bind() -> TcpListener {
 
 fn profile(listener: &TcpListener) -> ProfileConfig {
     ProfileConfig {
+        supports_store_false: Some(true),
         adapter: "openai-responses".into(),
         model: Some("fixture".into()),
         endpoint: Some(format!("http://{}/v1/", listener.local_addr().unwrap())),
@@ -77,7 +78,27 @@ fn profile(listener: &TcpListener) -> ProfileConfig {
         cache: None,
         timeout_secs: None,
         vision_max_edge: None,
+        ..Default::default()
     }
+}
+
+#[tokio::test]
+async fn undeclared_loopback_refuses_before_connecting() {
+    let listener = bind().await;
+    let mut config = profile(&listener);
+    config.supports_store_false = None;
+    let brain = brain::build(&config, None).unwrap();
+    let mut output = brain.open(context(), prompt("private"));
+    tokio::select! {
+        biased;
+        _ = listener.accept() => panic!("connected without a store:false declaration"),
+        event = output.try_next() => assert!(matches!(event, Err(ModelError::Config(reason)) if reason.contains("store:false"))),
+    }
+    assert!(
+        tokio::time::timeout(Duration::from_millis(25), listener.accept())
+            .await
+            .is_err()
+    );
 }
 
 async fn request(listener: &TcpListener) -> (TcpStream, String, Vec<u8>) {
@@ -170,6 +191,7 @@ fn routed_config(listener: &TcpListener) -> AppConfig {
         speech = "voice"
         [providers.eye]
         kind = "openai-responses"
+        supports_store_false = true
         endpoint = "http://{addr}/v1"
         model = "fixture"
         http_headers.X-Project = "visual"
@@ -702,7 +724,7 @@ async fn tool_calls_are_ordered_reconciled_once_and_followed_by_the_latest_scree
         );
         assert_eq!(
             input[4],
-            json!({"type":"function_call","call_id":"b","name":"text","arguments":"{\"text\":\"go\"}"})
+            json!({"type":"function_call","id":"fc_b","call_id":"b","name":"text","arguments":"{\"text\":\"go\"}"})
         );
         for (item, id) in input[5..7].iter().zip(["a", "b"]) {
             assert_eq!(item["type"], "function_call_output");
@@ -725,9 +747,9 @@ async fn tool_calls_are_ordered_reconciled_once_and_followed_by_the_latest_scree
             json!({"type":"response.completed"}),
         ]).await;
         let (socket, last) = responses_request(&listener).await;
-        assert_eq!(last["input"][9]["call_id"], "c");
+        assert_eq!(last["input"][8]["call_id"], "c");
         assert_eq!(
-            serde_json::from_str::<Value>(last["input"][9]["output"].as_str().unwrap()).unwrap(),
+            serde_json::from_str::<Value>(last["input"][8]["output"].as_str().unwrap()).unwrap(),
             json!({"status":"block","outcome":{"status":"aborted","completed_steps":1,"planned_steps":0,"state":"paused","reason":"cancelled"}})
         );
         sse(socket, &[json!({"type":"response.completed"})]).await;
@@ -1122,7 +1144,14 @@ async fn responses_recovers_grounded_mismatch_and_stream_rate_limit_with_trailin
             json!({"type":"response.completed"}),
         ]).await;
         let (socket, correction) = responses_request(&listener).await;
-        assert_frame(&correction["input"][0]["content"][1], (4, 4));
+        assert_eq!(
+            correction["input"]
+                .to_string()
+                .matches("input_image")
+                .count(),
+            1
+        );
+        assert_frame(&correction["input"][3]["content"][0], (4, 4));
         let result = &correction["input"][2];
         assert_eq!(result["type"], "function_call_output");
         assert_eq!(result["call_id"], "bad");

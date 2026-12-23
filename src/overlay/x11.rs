@@ -1221,6 +1221,19 @@ impl Surfaces for Windows {
         self.timestamp().map(Some).map_err(backend)
     }
 
+    fn confirm_pill_visible(&mut self) -> ResultOf<()> {
+        let attributes = self
+            .conn
+            .get_window_attributes(self.pill.window)
+            .map_err(backend)?
+            .reply()
+            .map_err(backend)?;
+        if attributes.map_state != x11rb::protocol::xproto::MapState::VIEWABLE {
+            return Err(OverlayError::sharing_unavailable());
+        }
+        Ok(())
+    }
+
     fn review_scroll_hit(&mut self, hit: Option<(u64, Rect)>) {
         self.review_viewport = hit.map(|(_, rect)| rect);
     }
@@ -1580,6 +1593,32 @@ mod tests {
             return Ok(false);
         }
         Ok(true)
+    }
+
+    #[tokio::test]
+    async fn isolated_xvfb_frame_tap_ack_matches_displayed_pixels() -> XResult<()> {
+        if !isolated("isolated_xvfb_frame_tap_ack_matches_displayed_pixels")? {
+            return Ok(());
+        }
+        let (conn, screen) = x11rb::connect(None)?;
+        let root = &conn.setup().roots[screen];
+        let options = HudOptions {
+            style: crate::config::HudStyle::Pill,
+            scale: Some(1.),
+            ..Default::default()
+        };
+        let hud = NativeOverlay::with_options(options)?;
+        let has_badge = || -> XResult<bool> {
+            let image = Image::get(&conn, root.root, 0, 0, root.width_in_pixels, 80)?.0;
+            Ok((0..80).any(|y| {
+                (0..root.width_in_pixels).any(|x| image.get_pixel(x, y) & 0xffffff == 0xffd394)
+            }))
+        };
+        hud.set_frame_tap(FrameTapState::Sharing).await?;
+        assert!(has_badge()?);
+        hud.set_frame_tap(FrameTapState::Revoked).await?;
+        assert!(!has_badge()?);
+        Ok(())
     }
 
     #[test]

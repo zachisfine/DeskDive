@@ -1,8 +1,9 @@
 use std::io::{self, BufRead, IsTerminal, Write};
 
 use deskdive::{
-    control::{CommandOutcome, ControlError, ControlHandle, SessionEvent, SessionState},
-    daemon::IpcRequest,
+    control::{
+        CommandOutcome, ControlError, ControlHandle, FailureDetail, SessionEvent, SessionState,
+    },
     host::{Host, IpcHost},
     i18n::{I18nCatalog, Locale, MsgKey::*},
     ui_copy::HINT_DOUBLE_ESC,
@@ -28,12 +29,24 @@ fn console() -> io::Result<mpsc::Receiver<io::Result<String>>> {
     Ok(rx)
 }
 
-fn show(state: SessionState, cause: Option<deskdive::control::PauseCause>, locale: Locale) {
+fn show(
+    state: SessionState,
+    cause: Option<deskdive::control::PauseCause>,
+    error_pause: bool,
+    locale: Locale,
+) {
     let key = match state {
         SessionState::Ready => StatusReady,
         SessionState::Listening => StatusListening,
         SessionState::Running => StatusRunning,
-        SessionState::Paused => cause.map_or(StatusPaused, |cause| cause.message_key()),
+        SessionState::Paused => cause.map_or(
+            if error_pause {
+                StatusPausedError
+            } else {
+                StatusPausedShort
+            },
+            |cause| cause.message_key(),
+        ),
         SessionState::Editing => StatusEditing,
         SessionState::Reviewing => StatusReviewing,
         SessionState::Terminated => StatusStopped,
@@ -55,7 +68,12 @@ pub async fn run(
     let mut failed = false;
     let mut pending = false;
     eprintln!("Type a command, /resume or quit. {HINT_DOUBLE_ESC}.");
-    show(initial.state, initial.pause_cause, locale);
+    show(
+        initial.state,
+        initial.pause_cause,
+        initial.error_pause,
+        locale,
+    );
     if initial.state == SessionState::Terminated {
         return Ok(());
     }
@@ -80,10 +98,10 @@ pub async fn run(
                     if state == SessionState::Paused {
                         let status = control.status().await?;
                         if status.state == state {
-                            show(state, status.pause_cause, locale);
+                            show(state, status.pause_cause, status.error_pause, locale);
                         }
                     } else {
-                        show(state, None, locale);
+                        show(state, None, false, locale);
                     }
                     if state == SessionState::Terminated {
                         break;
@@ -100,8 +118,8 @@ pub async fn run(
                 }
                 SessionEvent::Error(reason) if !interactive => {
                     if let Ok(status) = control.status().await
-                        && status.state == SessionState::Paused && status.pause_cause.is_some() {
-                        show(status.state, status.pause_cause, locale);
+                        && status.state == SessionState::Paused {
+                        show(status.state, status.pause_cause, status.error_pause, locale);
                     }
                     return Err(reason.into());
                 }
@@ -178,9 +196,24 @@ async fn show_attached(host: &IpcHost) -> Result<(), Error> {
     show(
         status.session.state,
         status.session.pause_cause,
+        status.session.error_pause,
         status.settings.locale,
     );
     Ok(())
+}
+
+fn failure_message(detail: FailureDetail) -> String {
+    let mut message = format!("Command failed ({:?}, {:?})", detail.stage, detail.kind);
+    if let Some(code) = detail.http_status {
+        message.push_str(&format!(" HTTP {code}"));
+    }
+    if let Some(code) = detail.rpc_code {
+        message.push_str(&format!(" RPC {code}"));
+    }
+    if let Some(code) = detail.os_error {
+        message.push_str(&format!(" OS error {code}"));
+    }
+    message
 }
 
 /// IPC v2 returns a terminal acknowledgement per prompt. Closing the console
@@ -206,15 +239,28 @@ pub async fn attached(host: &IpcHost, prompt: Option<String>) -> Result<(), Erro
             "/resume" => host.resume().await?,
             "/reconnect" => return Err("Reconnect the monitor at the resident desktop".into()),
             _ => {
-                let outcome = host.command(IpcRequest::Prompt { text: line }).await;
+                let (outcome, failure) = host.prompt(line).await?;
+                // A later status failure must never overwrite a confirmed outcome.
                 let status = show_attached(host).await;
-                match outcome? {
-                    Some(CommandOutcome::Failed) => return Err("Command failed".into()),
+                match outcome {
+                    Some(CommandOutcome::Failed) => {
+                        let Some(detail) = failure else {
+                            return Err("Command failed".into());
+                        };
+                        return Err(failure_message(detail).into());
+                    }
                     Some(CommandOutcome::Cancelled | CommandOutcome::Stopped) => {
                         return Err("Command cancelled".into());
                     }
                     Some(CommandOutcome::Planned) => eprintln!("Planned"),
                     Some(CommandOutcome::AppliedUnverified) => {
+                        if let Some(detail) = failure {
+                            return Err(format!(
+                                "Applied without verification. {}",
+                                failure_message(detail)
+                            )
+                            .into());
+                        }
                         eprintln!("Applied without verification")
                     }
                     Some(CommandOutcome::Completed) | None => {}

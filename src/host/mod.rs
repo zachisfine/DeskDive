@@ -1,7 +1,9 @@
+pub mod external;
 pub mod ipc;
 pub mod local;
 pub mod observation;
 
+pub use external::*;
 pub use ipc::IpcHost;
 pub use local::LocalHost;
 
@@ -19,6 +21,27 @@ use crate::{
 };
 
 pub const IPC_PROTOCOL_VERSION: u32 = 2;
+
+/// Owner-authorized local read context. Never serialize the monotonic origin
+/// or the privacy policy to a client. Recheck the scope after async traversal.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ObservationAccess {
+    pub session_id: String,
+    pub binding: crate::surface::SurfaceBinding,
+    pub clock_origin: tokio::time::Instant,
+    pub generation_id: u64,
+    pub topology_revision: u64,
+    pub excluded_apps: Vec<String>,
+}
+
+/// Actual delivered pixels for a derived image. The Owner supplies the
+/// original observation stamp, surface geometry and source raster.
+#[derive(Clone, Copy, Debug)]
+pub struct DeliveredView {
+    pub view_id: crate::desktop::ViewId,
+    pub roi: Rect,
+    pub raster: (u32, u32),
+}
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub struct ReviewId(pub u64);
@@ -238,10 +261,12 @@ pub struct ObserveToken {
     pub raw_digest: u128,
 }
 
-#[derive(Clone, Debug, PartialEq)]
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case", deny_unknown_fields)]
 pub enum ObserveResult {
     Full(HostObservation),
     Unchanged {
+        #[serde(with = "crate::decimal")]
         observation_id: u64,
         bounds: Rect,
         monitors: Vec<MonitorInfo>,
@@ -270,6 +295,12 @@ pub enum HostError {
 }
 
 pub trait Host: Send + Sync {
+    /// Optional IPC v2 extension. Probe before registration. A missing
+    /// extension never authorizes a legacy screenshot for a semantic read.
+    fn external(&self) -> Option<&dyn ExternalHost> {
+        None
+    }
+
     fn status(&self) -> BoxFuture<'_, Result<ControlStatus, HostError>>;
     fn observe(
         &self,

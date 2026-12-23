@@ -28,6 +28,7 @@ use windows_sys::{
 };
 
 use super::*;
+pub(super) use focus::{excluded_class, foreground_identity};
 use gdi::{Dib, PhysicalPixels};
 pub(crate) use input::{ReviewScrollHit, is_own_input, take_overlay_press, take_overlay_wheel};
 
@@ -49,6 +50,7 @@ pub struct Win32Desktop {
     keys: Arc<Mutex<input::Keys>>,
     scroll_owners: Arc<Mutex<input::ScrollOwners>>,
     launcher: Arc<launcher::Launcher>,
+    semantics: Option<Arc<semantic::SemanticCoordinator>>,
 }
 
 fn backend(error: io::Error) -> DesktopError {
@@ -74,6 +76,7 @@ impl Win32Desktop {
             keys: Arc::default(),
             scroll_owners: Arc::default(),
             launcher: Arc::new(launcher::Launcher::discover()),
+            semantics: semantic::platform(Instant::now()).map(Arc::new),
         };
         desktop.monitors()?;
         // Probe the actual input desktop. A service may have display metrics
@@ -269,6 +272,10 @@ fn focused_editable(hwnd: HWND) -> Option<bool> {
 }
 
 pub(crate) fn enumerate_monitors() -> Result<Vec<MonitorInfo>, DesktopError> {
+    enumerate_topology().map(|(monitors, _)| monitors)
+}
+
+pub(super) fn enumerate_topology() -> Result<(Vec<MonitorInfo>, u64), DesktopError> {
     let _pixels = PhysicalPixels::enter().map_err(backend)?;
     let mut handles: Vec<HMONITOR> = Vec::new();
     let ok = unsafe {
@@ -289,14 +296,19 @@ pub(crate) fn enumerate_monitors() -> Result<Vec<MonitorInfo>, DesktopError> {
         .into_iter()
         .map(monitor_info)
         .collect::<Result<Vec<_>, _>>()?;
-    // A change in enumeration order alone does not invalidate a frame.
-    monitors.sort_by(|a, b| a.id.cmp(&b.id));
-    Ok(monitors)
+    let revision = win32_plan::scope_displays(&mut monitors);
+    Ok((monitors, revision))
 }
 
 impl Driver for Win32Desktop {
     fn core(&self) -> &DesktopCore {
         &self.core
+    }
+
+    fn supports_bounded_hold(&self) -> bool {
+        // PressedKeys retains every failed up. DesktopBackend also requires
+        // live physical monitoring and an intervention bound.
+        true
     }
 
     fn monitors(&self) -> Result<Vec<MonitorInfo>, DesktopError> {
@@ -324,24 +336,99 @@ impl Driver for Win32Desktop {
         result
     }
 
-    fn active_window(&self) -> Result<Option<WindowInfo>, DesktopError> {
+    fn probe_app_exclusion(&self, source: Rect, excluded_apps: &[String]) -> AppCoverage {
+        focus::app_coverage(source, excluded_apps)
+    }
+
+    fn active_window(
+        &self,
+        apps: &[String],
+    ) -> Result<Option<(WindowInfo, WindowIdentity)>, DesktopError> {
         let _pixels = PhysicalPixels::enter().map_err(backend)?;
-        unsafe {
-            let hwnd = GetForegroundWindow();
-            if hwnd.is_null() {
-                return Ok(None);
-            }
-            let mut title = vec![0; GetWindowTextLengthW(hwnd) as usize + 1];
-            let length = GetWindowTextW(hwnd, title.as_mut_ptr(), title.len() as i32);
-            let mut bounds = RECT::default();
-            Ok(Some(WindowInfo {
-                editable: focused_editable(hwnd),
-                id: format!("{hwnd:p}"),
-                title: String::from_utf16_lossy(&title[..length as usize]),
-                app: window_class(hwnd),
-                bounds: (GetWindowRect(hwnd, &mut bounds) != 0).then(|| rect(bounds)),
+        Ok(foreground_identity()
+            .filter(|(hwnd, identity)| {
+                !semantic::app_excluded(apps, || identity.app.as_deref())
+                    && !focus::excluded_class(*hwnd, apps)
+            })
+            .map(|(hwnd, identity)| {
+                (
+                    WindowInfo {
+                        editable: focused_editable(hwnd),
+                        id: identity.id.clone(),
+                        title: focus::window_title(hwnd),
+                        app: identity.app.clone(),
+                        bounds: focus::outer_bounds(hwnd),
+                    },
+                    identity,
+                )
             }))
-        }
+    }
+
+    fn hit_test(&self, point: (i32, i32), _: &WindowIdentity) -> Option<WindowIdentity> {
+        let _pixels = PhysicalPixels::enter().ok()?;
+        focus::hit(point)
+    }
+
+    fn button_needs_release(&self, _: MouseButton) -> bool {
+        true
+    }
+
+    fn visible_frame_bounds(&self, window: &WindowInfo) -> Option<Rect> {
+        focus::visible_frame_bounds(&window.id)
+    }
+
+    fn preflight_target<'a>(&'a self, target: &'a TargetBinding) -> BoxFuture<'a, CheckResult> {
+        Box::pin(async move {
+            let id = target.observation.observation_id.get();
+            if target.evidence.binding != self.binding().reference
+                || target.evidence.source_revision != self.source_revision(id)
+            {
+                return CheckResult::Changed;
+            }
+            let Some(frame) = self
+                .core
+                .metadata()
+                .into_iter()
+                .find(|m| m.observation_id == id)
+            else {
+                return CheckResult::Unavailable;
+            };
+            let Ok(monitors) = self.monitors() else {
+                return CheckResult::Unavailable;
+            };
+            if frame.monitors != monitors {
+                return CheckResult::Changed;
+            }
+            focus::preflight(target)
+        })
+    }
+
+    fn dispatch_url<'a>(
+        &'a self,
+        url: &'a str,
+        cancel: CancellationToken,
+    ) -> BoxFuture<'a, Result<crate::control::DispatchDisposition, DesktopError>> {
+        Box::pin(launcher::dispatch_url(url, cancel))
+    }
+
+    async fn text_entry_evidence(&self) -> Result<TextEntryEvidence, DesktopError> {
+        use semantic::SemanticProvider;
+        let Some(provider) = &self.semantics else {
+            return Ok(TextEntryEvidence::Unavailable);
+        };
+        Ok(match provider.focused_entry().await {
+            Ok(entry) if entry.sample.state == EntryState::Protected => {
+                TextEntryEvidence::Protected.sampled_in(entry.window)
+            }
+            Ok(entry)
+                if entry.sample.state == EntryState::Clear
+                    && foreground_identity()
+                        .is_some_and(|(_, live)| Some(live) == entry.window) =>
+            {
+                TextEntryEvidence::Clear.sampled_in(entry.window)
+            }
+            _ => TextEntryEvidence::Unavailable,
+        })
     }
 
     fn pointer(&self) -> Result<Option<(i32, i32, bool, bool)>, DesktopError> {

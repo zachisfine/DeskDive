@@ -33,6 +33,400 @@ fn annotation_sharing_is_opt_in_and_a_noop_surface_cannot_attest_a_still_notice(
     assert!(!NoopOverlay::new().is_visible_surface());
 }
 
+#[cfg(unix)]
+#[tokio::test]
+async fn attached_hud_auto_reports_resident_visibility_even_with_local_headless_flag() {
+    use deskdive::{
+        config::AppConfig,
+        daemon::{DaemonServer, spawn_ipc_server},
+        i18n::{I18nCatalog, MsgKey},
+        telemetry::JsonlLedger,
+    };
+    use std::process::Stdio;
+    use tokio::{io::AsyncWriteExt, process::Command};
+
+    for visible in [false, true] {
+        let dir = tempfile::tempdir_in("/tmp").unwrap();
+        let root = dir.path().join(".config/deskdive");
+        std::fs::create_dir_all(&root).unwrap();
+        let config = root.join("deskdive.toml");
+        std::fs::write(&config, "version=1\n").unwrap();
+        let app = AppConfig::from_file(&config).unwrap();
+        let io = Arc::new(Harness::default());
+        let overlay: Arc<dyn Overlay> = if visible {
+            Arc::new(FakeOverlay::new())
+        } else {
+            Arc::new(NoopOverlay::new())
+        };
+        let control = io.start_with_overlay((&app).into(), overlay.clone()).await;
+        let server = DaemonServer::new(
+            control.clone(),
+            overlay,
+            &config,
+            &app,
+            JsonlLedger::new(root.join("logs")).unwrap(),
+        )
+        .unwrap();
+        let task = spawn_ipc_server(root.join("run/deskdive.sock"), server.clone()).unwrap();
+        let mut cmd = Command::new(env!("CARGO_BIN_EXE_deskdive"));
+        cmd.args(["--hud", "auto", "--locale", "de", "mcp"])
+            .env("HOME", dir.path())
+            .env_remove("DISPLAY")
+            .env_remove("WAYLAND_DISPLAY")
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .kill_on_drop(true);
+        if visible {
+            cmd.arg("--headless");
+        }
+        let mut client = cmd.spawn().unwrap();
+        client.stdin.take().unwrap().write_all(b"{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"tools/call\",\"params\":{\"name\":\"session_status\"}}\n").await.unwrap();
+        let output = tokio::time::timeout(Duration::from_secs(10), client.wait_with_output())
+            .await
+            .unwrap()
+            .unwrap();
+        server.cancellation_token().cancel();
+        task.await.unwrap().unwrap();
+        assert!(output.status.success(), "{output:?}");
+        let response: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
+        let data = &response["result"]["structuredContent"];
+        assert_eq!(
+            data["session_id"],
+            control.status().await.unwrap().session_id
+        );
+        assert_eq!(data["supervision"]["hud_visible"], visible, "{response}");
+        assert_eq!(
+            data["supervision"]["confirmation_available"], visible,
+            "{response}"
+        );
+        let warning = I18nCatalog::new(Locale::De).text(MsgKey::HudAutoHidden);
+        let stderr = String::from_utf8(output.stderr).unwrap();
+        assert_eq!(
+            stderr.lines().any(|line| line == warning),
+            !visible,
+            "{stderr}"
+        );
+    }
+}
+
+#[tokio::test]
+async fn guide_layer_retains_source_geometry_on_finish_repaint_and_append() {
+    let overlay = FakeOverlay::with_options(HudOptions {
+        scale: Some(1.),
+        ..Default::default()
+    });
+    let source = Rect {
+        x: -401,
+        y: 180,
+        width: 401,
+        height: 301,
+    };
+    let normalized = NormalizedRect {
+        top_left: NormPoint { x: 0.1, y: 0.2 },
+        bottom_right: NormPoint { x: 0.6, y: 0.8 },
+    };
+    let resolved = normalized.resolve(source).unwrap();
+    assert_eq!(
+        resolved,
+        OverlayShape::Box {
+            bounds: Rect {
+                x: -361,
+                y: 240,
+                width: 201,
+                height: 181,
+            },
+        }
+    );
+    for invalid in [
+        NormPoint { x: 0.1, y: 0.8 },
+        NormPoint { x: 0.6, y: 0.2 },
+        NormPoint { x: 1.1, y: 0.8 },
+        NormPoint {
+            x: f64::NAN,
+            y: 0.8,
+        },
+    ] {
+        assert!(
+            NormalizedRect {
+                bottom_right: invalid,
+                ..normalized
+            }
+            .resolve(source)
+            .is_err()
+        );
+    }
+    let layer = Arc::new(AnnotationLayer {
+        owner: AnnotationOwner::Client(deskdive::host::ClientId(uuid::Uuid::new_v4())),
+        source_observation: Some(ObservationRef {
+            surface_id: 1,
+            observation_id: 17.try_into().unwrap(),
+        }),
+        source_bounds: source,
+        topology_revision: Some(7),
+        shapes: vec![
+            resolved,
+            OverlayShape::Circle {
+                center: NormPoint { x: 0.8, y: 0.5 },
+                radius_px: 12.,
+            },
+        ],
+        lifecycle: AnnotationLifecycle::UntilCleared,
+    });
+    let mut context = HudContext {
+        annotations: Some(layer.clone()),
+        ..Default::default()
+    };
+    let mut scene = companion_scene(PillState::Running);
+    scene.bounds = Rect {
+        x: 0,
+        y: 0,
+        width: 1,
+        height: 1,
+    };
+    overlay
+        .present_hud(scene.clone(), context.clone())
+        .await
+        .unwrap();
+    let marks = overlay.render().unwrap().unwrap().canvas;
+    assert_eq!((marks.width(), marks.height()), (401, 301));
+    assert!(marks.pixel(40, 150).unwrap().alpha() > 0);
+    assert!(marks.pixel(240, 150).unwrap().alpha() > 0);
+    assert!(marks.pixel(332, 150).unwrap().alpha() > 0);
+
+    scene.pill = PillState::Ready;
+    overlay
+        .finish_hud(scene.clone(), HudContext::default())
+        .await
+        .unwrap();
+    overlay.set_locale(Locale::Ja);
+    assert_eq!(overlay.scene().unwrap().bounds, source);
+    assert_eq!(overlay.scene().unwrap().shapes, layer.shapes);
+    assert_eq!(
+        overlay.render().unwrap().unwrap().canvas.data(),
+        marks.data()
+    );
+
+    scene.bounds = companion_scene(PillState::Ready).bounds;
+    overlay
+        .present_hud(scene.clone(), context.clone())
+        .await
+        .unwrap();
+    assert_eq!(overlay.scene().unwrap().bounds, source);
+    assert_eq!(
+        overlay.render().unwrap().unwrap().canvas.data(),
+        marks.data()
+    );
+
+    let legacy = OverlayShape::Box {
+        bounds: Rect {
+            x: -110,
+            y: 400,
+            width: 30,
+            height: 40,
+        },
+    };
+    Arc::make_mut(context.annotations.as_mut().unwrap())
+        .shapes
+        .push(legacy.clone());
+    overlay.present_hud(scene.clone(), context).await.unwrap();
+    let appended = overlay.scene().unwrap();
+    assert_eq!(appended.bounds, source);
+    assert_eq!(&appended.shapes[..2], layer.shapes.as_slice());
+    assert_eq!(appended.shapes[2], legacy);
+    let pixels = overlay.render().unwrap().unwrap().canvas;
+    assert_eq!(pixels.pixel(40, 150), marks.pixel(40, 150));
+    assert_eq!(pixels.pixel(332, 150), marks.pixel(332, 150));
+    assert!(pixels.pixel(291, 240).unwrap().alpha() > 0);
+    overlay
+        .present_hud(scene, HudContext::default())
+        .await
+        .unwrap();
+    assert!(overlay.scene().unwrap().shapes.is_empty());
+    assert!(
+        overlay
+            .render()
+            .unwrap()
+            .unwrap()
+            .canvas
+            .pixels()
+            .iter()
+            .all(|p| p.alpha() == 0)
+    );
+}
+
+#[tokio::test]
+async fn scoped_guide_turn_keeps_annotations_after_finish_without_execution_grant() {
+    use deskdive::{host::LocalHost, mcp::Dispatcher};
+    use serde_json::{Value, json};
+
+    let left = Rect {
+        x: -401,
+        y: 180,
+        width: 401,
+        height: 301,
+    };
+    let right = Rect {
+        x: 0,
+        y: 0,
+        width: 601,
+        height: 501,
+    };
+    let desktop = Arc::new(
+        FakeDesktop::with_monitors(vec![
+            MonitorInfo {
+                id: "left".into(),
+                bounds: left,
+                primary: false,
+                work_area: None,
+                scale_factor: 1.,
+            },
+            MonitorInfo {
+                id: "right".into(),
+                bounds: right,
+                primary: true,
+                work_area: None,
+                scale_factor: 1.,
+            },
+        ])
+        .unwrap(),
+    );
+    let hud = Arc::new(Recorder::default());
+    let control = hud.start_with(desktop.clone(), hud.io.clone()).await;
+    control
+        .set_execution_mode(ExecutionMode::Guide)
+        .await
+        .unwrap();
+    let host = LocalHost::new(control.clone());
+    let mcp = Dispatcher::new(&host);
+    let call = async |id, name: &str, args: Value| {
+        mcp.dispatch(json!({"jsonrpc":"2.0","id":id,"method":"tools/call",
+            "params":{"name":name,"arguments":args}}))
+            .await
+            .unwrap()
+    };
+    let begin = call(
+        1,
+        "desktop_act",
+        json!({"request_id":"1","action":{"begin_turn":{}}}),
+    )
+    .await;
+    let turn = begin["result"]["structuredContent"]["state"]["begun"]["turn_id"].clone();
+    assert!(turn.is_string(), "{begin}");
+    assert_eq!(control.status().await.unwrap().grant_owner, None);
+    let observe = call(
+        2,
+        "desktop_observe",
+        json!({"monitor_id":"left","max_size":[80,60]}),
+    )
+    .await;
+    assert_eq!(observe["result"]["isError"], false, "{observe}");
+    let draw = call(
+        3,
+        "overlay_annotate",
+        json!({"request_id":"2","shapes":[
+            {"normalized_rect":{"top_left":{"x":0.1,"y":0.2},"bottom_right":{"x":0.6,"y":0.8}}},
+            {"box":{"bounds":{"x":-110,"y":400,"width":30,"height":40}}},
+            {"circle":{"center":{"x":0.8,"y":0.5},"radius_px":12.0}}
+        ]}),
+    )
+    .await;
+    assert_eq!(
+        draw["result"]["structuredContent"]["status"], "executed",
+        "{draw}"
+    );
+    let (scene, context) = hud.last();
+    let original = context.annotations.unwrap();
+    assert_eq!(scene.bounds, left);
+    assert_eq!(original.source_bounds, left);
+    assert!(matches!(original.owner, AnnotationOwner::Client(_)));
+    assert!(original.source_observation.is_some());
+    assert!(original.topology_revision.is_some());
+    assert_eq!(original.lifecycle, AnnotationLifecycle::UntilCleared);
+    assert_eq!(
+        original.shapes[0],
+        OverlayShape::Box {
+            bounds: Rect {
+                x: -361,
+                y: 240,
+                width: 201,
+                height: 181
+            }
+        }
+    );
+    assert_eq!(
+        original.shapes[1],
+        OverlayShape::Box {
+            bounds: Rect {
+                x: -110,
+                y: 400,
+                width: 30,
+                height: 40
+            }
+        }
+    );
+    assert_eq!(control.status().await.unwrap().grant_owner, None);
+    desktop.inject_physical(InputKind::Motion { dx: 100., dy: 100. });
+    tokio::task::yield_now().await;
+    assert_eq!(control.status().await.unwrap().state, SessionState::Running);
+    let finish = call(
+        4,
+        "desktop_act",
+        json!({"request_id":"3","action":{"finish":{"turn_id":turn}}}),
+    )
+    .await;
+    assert_eq!(
+        finish["result"]["structuredContent"]["state"], "completed",
+        "{finish}"
+    );
+    assert_eq!(hud.last().0.pill, PillState::Ready);
+    assert_eq!(hud.last().1.annotations.as_deref(), Some(original.as_ref()));
+    assert_eq!(control.status().await.unwrap().grant_owner, None);
+    let observe = call(5, "desktop_observe", json!({"monitor_id":"right"})).await;
+    assert_eq!(observe["result"]["isError"], false, "{observe}");
+    control.set_muted(true).await.unwrap();
+    assert_eq!(hud.last().0.bounds, left);
+    assert_eq!(hud.last().1.annotations.as_deref(), Some(original.as_ref()));
+    let append = call(
+        6,
+        "overlay_annotate",
+        json!({"request_id":"4","shapes":[
+            {"circle":{"center":{"x":0.5,"y":0.5},"radius_px":10.0}}
+        ]}),
+    )
+    .await;
+    assert_eq!(
+        append["result"]["structuredContent"]["status"], "executed",
+        "{append}"
+    );
+    let (scene, context) = hud.last();
+    let appended = context.annotations.unwrap();
+    assert_eq!(appended.owner, original.owner);
+    assert_eq!(appended.topology_revision, original.topology_revision);
+    assert_eq!(appended.shapes.len(), 4);
+    assert_eq!(control.status().await.unwrap().grant_owner, None);
+    assert_eq!(&appended.shapes[..2], &original.shapes[..2]);
+    assert_eq!(appended.source_bounds, scene.bounds);
+    for (shape, expected) in appended.shapes[2..].iter().zip([(-81, 330), (300, 250)]) {
+        let OverlayShape::Circle { center, .. } = shape else {
+            panic!("{shape:?}")
+        };
+        assert_eq!(center.to_pixel(scene.bounds).unwrap(), expected);
+    }
+    let blocked = call(
+        7,
+        "desktop_act",
+        json!({"request_id":"5","action":{"move":{"target":{"point":{"x":0.5,"y":0.5}}}}}),
+    )
+    .await;
+    assert_eq!(blocked["result"]["isError"], true, "{blocked}");
+    assert!(submit(&control, Update::StillExport).await.is_err());
+    assert_eq!(control.status().await.unwrap().grant_owner, None);
+    assert!(desktop.recorded().is_empty());
+    assert!(hud.io.applied.lock().unwrap().is_empty());
+    control.stop().await.unwrap();
+}
+
 #[tokio::test]
 async fn accepted_editor_command_survives_annotations_and_retires_with_the_turn() {
     let hud = Arc::new(Recorder::default());
@@ -512,6 +906,353 @@ fn closed_pill() -> impl Fn() -> Vec<u8> {
         .reply()
         .unwrap()
         .data
+    }
+}
+
+#[cfg(target_os = "linux")]
+#[tokio::test]
+async fn native_guide_hover_clear_requires_the_actual_cursor_on_a_mark() {
+    use x11rb::{connection::Connection, image::Image, protocol::xproto::ConnectionExt};
+    if !isolated_x11("native_guide_hover_clear_requires_the_actual_cursor_on_a_mark") {
+        return;
+    }
+    let (conn, screen) = x11rb::connect(None).unwrap();
+    let root = conn.setup().roots[screen].root;
+    let warp = |x, y| {
+        conn.warp_pointer(x11rb::NONE, root, 0, 0, 0, 0, x, y)
+            .unwrap()
+            .check()
+            .unwrap();
+    };
+    let pixel = |x, y| {
+        Image::get(&conn, root, x, y, 1, 1)
+            .unwrap()
+            .0
+            .get_pixel(0, 0)
+    };
+    let overlay = NativeOverlay::with_options(HudOptions {
+        scale: Some(1.),
+        ..Default::default()
+    })
+    .unwrap();
+    let scene = companion_scene(PillState::Ready);
+    let source = Rect {
+        x: 100,
+        y: 200,
+        width: 401,
+        height: 301,
+    };
+    let point = (140, 350);
+    let layer = Arc::new(AnnotationLayer {
+        owner: AnnotationOwner::Session,
+        source_observation: Some(ObservationRef {
+            surface_id: 1,
+            observation_id: 17.try_into().unwrap(),
+        }),
+        source_bounds: source,
+        topology_revision: Some(7),
+        shapes: vec![
+            NormalizedRect {
+                top_left: NormPoint { x: 0.1, y: 0.2 },
+                bottom_right: NormPoint { x: 0.6, y: 0.8 },
+            }
+            .resolve(source)
+            .unwrap(),
+        ],
+        lifecycle: AnnotationLifecycle::ClearOnHover,
+    });
+    assert_eq!(layer.hover_point(None, 7), None);
+    assert_eq!(layer.hover_point(Some(point), 8), None);
+    assert_eq!(layer.hover_point(Some((501, 350)), 7), None);
+    assert_eq!(layer.hover_point(Some(point), 7), Some(point));
+    assert_eq!(
+        AnnotationLayer {
+            lifecycle: AnnotationLifecycle::UntilCleared,
+            ..(*layer).clone()
+        }
+        .hover_point(Some(point), 7),
+        None
+    );
+    let mut context = HudContext {
+        annotations: Some(layer),
+        ..Default::default()
+    };
+    warp(50, 150);
+    overlay
+        .present_hud(scene.clone(), HudContext::default())
+        .await
+        .unwrap();
+    let clean = pixel(140, 350);
+    overlay
+        .present_hud(scene.clone(), context.clone())
+        .await
+        .unwrap();
+    let mark = pixel(140, 350);
+    assert_ne!(mark, clean);
+    overlay.feedback(HudCue {
+        generation_id: 0,
+        seq: 1,
+        at: tokio::time::Instant::now(),
+        kind: HudCueKind::Pointer { at: point },
+    });
+    overlay.clear_trusted(0).await.unwrap();
+    assert_eq!(pixel(140, 350), mark);
+    // Being inside the source display alone is not a hit on an annotation.
+    warp(120, 220);
+    overlay.clear_trusted(0).await.unwrap();
+    assert_eq!(pixel(140, 350), mark);
+    warp(240, 350);
+    until(|| pixel(140, 350) == clean).await;
+    warp(50, 150);
+    overlay
+        .finish_hud(scene.clone(), context.clone())
+        .await
+        .unwrap();
+    overlay.set_locale(Locale::De);
+    overlay.clear_trusted(0).await.unwrap();
+    assert_eq!(pixel(140, 350), clean);
+    Arc::make_mut(context.annotations.as_mut().unwrap())
+        .shapes
+        .push(OverlayShape::Box {
+            bounds: Rect {
+                x: 410,
+                y: 400,
+                width: 40,
+                height: 40,
+            },
+        });
+    let clean_append = pixel(410, 420);
+    overlay.present_hud(scene, context).await.unwrap();
+    assert_ne!(pixel(410, 420), clean_append);
+    assert_eq!(pixel(140, 350), clean);
+}
+
+#[cfg(target_os = "linux")]
+#[tokio::test]
+async fn native_hud_uses_selected_monitor_and_falls_back_when_it_disappears() {
+    use clap::Parser;
+    use deskdive::{cli::Cli, config::AppConfig};
+    use x11rb::{
+        connection::Connection,
+        protocol::{
+            randr::{self, ConnectionExt as _},
+            xproto::{ConnectionExt as _, MapState},
+        },
+    };
+    if !isolated_x11("native_hud_uses_selected_monitor_and_falls_back_when_it_disappears") {
+        return;
+    }
+    let (conn, screen) = x11rb::connect(None).unwrap();
+    let root = &conn.setup().roots[screen];
+    let half = root.width_in_pixels / 2;
+    let mut secondary = 0;
+    for (id, x) in [("capture", 0), ("hud", half)] {
+        let atom = conn
+            .intern_atom(false, id.as_bytes())
+            .unwrap()
+            .reply()
+            .unwrap()
+            .atom;
+        conn.randr_set_monitor(
+            root.root,
+            randr::MonitorInfo {
+                name: atom,
+                primary: false,
+                automatic: false,
+                x: x as i16,
+                y: 0,
+                width: half,
+                height: root.height_in_pixels,
+                width_in_millimeters: 160,
+                height_in_millimeters: 200,
+                outputs: vec![],
+            },
+        )
+        .unwrap()
+        .check()
+        .unwrap();
+        if id == "hud" {
+            secondary = atom;
+        }
+    }
+    let app = AppConfig::from_toml_str(
+        "version=1\n[control]\nmonitor_id='capture'\n[ui]\nhud_monitor='hud'",
+    )
+    .unwrap();
+    let cli = Cli::try_parse_from([
+        "deskdive",
+        "--hud-scale",
+        "1",
+        "--hud-anchor",
+        "top-left",
+        "mcp",
+    ])
+    .unwrap();
+    let overlay = NativeOverlay::with_options(cli.hud_options(&app)).unwrap();
+    let scene = companion_scene(PillState::Ready);
+    overlay
+        .present_hud(scene.clone(), HudContext::default())
+        .await
+        .unwrap();
+    let pill = || {
+        conn.query_tree(root.root)
+            .unwrap()
+            .reply()
+            .unwrap()
+            .children
+            .into_iter()
+            .filter_map(|id| {
+                let geometry = conn.get_geometry(id).unwrap().reply().unwrap();
+                let attrs = conn.get_window_attributes(id).unwrap().reply().unwrap();
+                (geometry.height == 44 && attrs.map_state == MapState::VIEWABLE).then_some(geometry)
+            })
+            .next()
+            .unwrap()
+    };
+    let actual = pill();
+    assert!(actual.x >= half as i16 && actual.x as u16 + actual.width <= root.width_in_pixels);
+    assert_eq!(
+        ControlConfig::from(&app).capture.monitor_id.as_deref(),
+        Some("capture")
+    );
+    conn.randr_delete_monitor(root.root, secondary)
+        .unwrap()
+        .check()
+        .unwrap();
+    overlay
+        .present_hud(scene, HudContext::default())
+        .await
+        .unwrap();
+    // The disappearing selected output must resolve to an enumerated fallback.
+    let fallback = pill();
+    assert!(fallback.x >= 0 && fallback.x as u16 + fallback.width <= root.width_in_pixels);
+    assert!(fallback.x < half as i16);
+}
+
+#[cfg(target_os = "linux")]
+#[tokio::test]
+async fn native_frame_tap_ack_attests_visible_badge_and_revokes_it() {
+    use deskdive::{
+        config::HudStyle,
+        host::ClientId,
+        surface::{ConnectionScope, LocalConnection, SurfaceBindingRef, local::ConnectionBinding},
+        tray::TrayAvailability,
+    };
+    use x11rb::{connection::Connection, image::Image};
+    if !isolated_x11("native_frame_tap_ack_attests_visible_badge_and_revokes_it") {
+        return;
+    }
+    let (conn, screen) = x11rb::connect(None).unwrap();
+    let root = &conn.setup().roots[screen];
+    let badge = || {
+        let image = Image::get(&conn, root.root, 0, 0, root.width_in_pixels, 100)
+            .unwrap()
+            .0;
+        // Paused chrome also uses amber ink. Require the wide solid badge
+        // background rather than a single amber pixel in a status glyph.
+        (0..100).any(|y| {
+            let mut run = 0;
+            (0..root.width_in_pixels).any(|x| {
+                run = if image.get_pixel(x, y) & 0xffffff == 0xffd394 {
+                    run + 1
+                } else {
+                    0
+                };
+                run >= 30
+            })
+        })
+    };
+    let overlay = NativeOverlay::with_options(HudOptions {
+        style: HudStyle::TrayOnly,
+        scale: Some(1.),
+        locale: Locale::En,
+        ..Default::default()
+    })
+    .unwrap();
+    overlay.set_tray_availability(TrayAvailability::Available);
+    let scene = companion_scene(PillState::Ready);
+    overlay
+        .present_hud(scene.clone(), HudContext::default())
+        .await
+        .unwrap();
+    assert!(!overlay.is_visible_surface());
+    assert!(!badge());
+    let binding = |id| {
+        LocalConnection::new(ConnectionBinding {
+            instance_id: uuid::Uuid::new_v4(),
+            session_id: "test-session".into(),
+            registration_id: ClientId(uuid::Uuid::new_v4()),
+            surface: SurfaceBindingRef {
+                surface_id: 1,
+                binding_generation: 1,
+            },
+            connection_id: id,
+            scope: ConnectionScope::FrameTap,
+        })
+    };
+    overlay.set_frame_tap(FrameTapState::Sharing).await.unwrap();
+    assert!(overlay.is_visible_surface() && badge());
+    overlay
+        .finish_hud(scene.clone(), HudContext::default())
+        .await
+        .unwrap();
+    assert!(badge());
+    overlay.set_frame_tap(FrameTapState::Revoked).await.unwrap();
+    assert!(!overlay.is_visible_surface() && !badge());
+
+    // Hidden capture cannot ACK a live badge, including after the restore.
+    overlay.hide_for_capture().await.unwrap();
+    assert!(overlay.set_frame_tap(FrameTapState::Sharing).await.is_err());
+    overlay.restore_after_capture().await.unwrap();
+    overlay
+        .present_hud(scene.clone(), HudContext::default())
+        .await
+        .unwrap();
+    assert!(!overlay.is_visible_surface() && !badge());
+    // The daemon only binds a subscriber when the overlay is already visible.
+    overlay.set_hud_style(HudStyle::Pill);
+    overlay
+        .present_hud(scene.clone(), HudContext::default())
+        .await
+        .unwrap();
+    let connection = binding(1);
+    overlay.bind_frame_tap(connection.clone());
+    overlay.set_frame_tap(FrameTapState::Sharing).await.unwrap();
+    assert!(badge() && connection.accepts(connection.binding()));
+    overlay.set_frame_tap(FrameTapState::Revoked).await.unwrap();
+    assert!(!badge() && !connection.accepts(connection.binding()));
+    let review = ReviewPrompt {
+        review_id: 1,
+        presentation_id: 1,
+        details: ReviewDetails::from_summary("Review"),
+        deadline: tokio::time::Instant::now() + Duration::from_secs(60),
+    };
+    for (id, state) in [
+        (2, PillState::Paused),
+        (3, PillState::Reviewing(review)),
+        (4, PillState::Terminated),
+    ] {
+        overlay
+            .present_hud(scene.clone(), HudContext::default())
+            .await
+            .unwrap();
+        let connection = binding(id);
+        overlay.bind_frame_tap(connection.clone());
+        overlay.set_frame_tap(FrameTapState::Sharing).await.unwrap();
+        assert!(badge());
+        overlay
+            .present_hud(
+                Scene {
+                    pill: state,
+                    ..scene.clone()
+                },
+                HudContext::default(),
+            )
+            .await
+            .unwrap();
+        assert!(!badge());
+        assert!(!connection.accepts(connection.binding()));
+        assert!(overlay.set_frame_tap(FrameTapState::Sharing).await.is_err());
     }
 }
 
@@ -1459,6 +2200,109 @@ fn ink(p: &tiny_skia::Pixmap, x: u32, y: u32) -> [u8; 4] {
     [c.red(), c.green(), c.blue(), c.alpha()]
 }
 
+#[tokio::test]
+async fn frame_tap_badge_is_localized_and_offscreen_rendering_cannot_ack_sharing() {
+    use deskdive::{
+        config::FrameTapSettings,
+        i18n::{I18nCatalog, MsgKey},
+    };
+    assert!(!FrameTapSettings::default().enabled);
+    assert!(!HudContext::default().sharing());
+    let overlay = FakeOverlay::with_options(HudOptions {
+        scale: Some(1.),
+        ..Default::default()
+    });
+    let scene = companion_scene(PillState::Ready);
+    assert!(
+        NoopOverlay::new()
+            .set_frame_tap(FrameTapState::Sharing)
+            .await
+            .is_err()
+    );
+    let amber = |p: &tiny_skia::Pixmap| {
+        p.pixels()
+            .iter()
+            .any(|c| [c.red(), c.green(), c.blue()] == [255, 211, 148])
+    };
+    let mut glyphs = Vec::new();
+    for (locale, expected) in Locale::ALL.into_iter().zip([
+        "LIVE", "实时", "共有", "공유", "VIVO", "VIVO", "ЭФИР", "LIVE",
+    ]) {
+        assert_eq!(
+            I18nCatalog::new(locale).text(MsgKey::FrameTapLiveBadge),
+            expected
+        );
+        overlay.set_locale(locale);
+        overlay
+            .present_hud(scene.clone(), HudContext::default())
+            .await
+            .unwrap();
+        let quiet = overlay.render().unwrap().unwrap();
+        assert!(!amber(&quiet.pill));
+        assert!(overlay.set_frame_tap(FrameTapState::Sharing).await.is_err());
+        assert_eq!(
+            overlay.render().unwrap().unwrap().pill.data(),
+            quiet.pill.data()
+        );
+        overlay
+            .present_hud(
+                scene.clone(),
+                HudContext {
+                    frame_tap: FrameTapState::Sharing,
+                    ..Default::default()
+                },
+            )
+            .await
+            .unwrap();
+        let live = overlay.render().unwrap().unwrap();
+        assert!(amber(&live.pill), "{locale:?}");
+        assert_eq!(live.pill.height(), quiet.pill.height());
+        assert_eq!(live.layout.stop, quiet.layout.stop);
+        assert_eq!(live.canvas.data(), quiet.canvas.data());
+        // Only the badge region is compared, so a localized status line cannot
+        // accidentally satisfy the glyph assertion.
+        let mut glyph = Vec::new();
+        for y in live.pill.height() - 21..live.pill.height() - 5 {
+            for x in 14..62 {
+                glyph.push(ink(&live.pill, x, y));
+            }
+        }
+        // Accept anti-aliased dark ink over the amber badge across platform font rasterizers.
+        assert!(
+            glyph.iter().any(|c| c[0] < 120 && c[1] < 120 && c[2] < 120),
+            "{locale:?}"
+        );
+        glyphs.push(glyph);
+        overlay.set_frame_tap(FrameTapState::Revoked).await.unwrap();
+        assert_eq!(
+            overlay.render().unwrap().unwrap().pill.data(),
+            quiet.pill.data()
+        );
+        for state in [
+            FrameTapState::Disabled,
+            FrameTapState::Available,
+            FrameTapState::Revoked,
+        ] {
+            overlay
+                .present_hud(
+                    scene.clone(),
+                    HudContext {
+                        frame_tap: state,
+                        ..Default::default()
+                    },
+                )
+                .await
+                .unwrap();
+            assert_eq!(
+                overlay.render().unwrap().unwrap().pill.data(),
+                quiet.pill.data()
+            );
+        }
+    }
+    assert_ne!(glyphs[0], glyphs[4]); // LIVE and VIVO
+    assert_eq!(glyphs[4], glyphs[5]); // Spanish and Portuguese have the same badge
+}
+
 #[tokio::test(start_paused = true)]
 async fn steady_recording_keeps_the_closed_pill_and_stop_fixed_even_at_an_hour() {
     let hud = FakeOverlay::new();
@@ -1803,6 +2647,43 @@ async fn standalone_pill_keeps_the_sheet_during_an_ordinary_refresh() {
     );
     hud.toggle_quick_panel();
     assert!(hud.panel_targets().is_empty());
+}
+
+#[tokio::test]
+async fn policy_review_notices_render_distinctly_and_keep_stop_in_each_locale() {
+    use deskdive::control::policy::{ReviewReason, ReviewSource};
+    let control = Arc::new(Harness::default()).start().await;
+    let mut details = control.status().await.unwrap().supervision.unwrap();
+    let overlay = FakeOverlay::new();
+    let scene = companion_scene(PillState::Running);
+    for locale in Locale::ALL {
+        overlay.set_locale(locale);
+        let mut notices = Vec::new();
+        for (source, reason) in [
+            (ReviewSource::LocalPolicy, ReviewReason::ActionRestricted),
+            (
+                ReviewSource::ExternalEvaluator,
+                ReviewReason::EvaluatorRequested,
+            ),
+        ] {
+            details.policy_reason = Some(PolicyRestriction::RequireReview { source, reason });
+            overlay
+                .present_hud(
+                    scene.clone(),
+                    HudContext {
+                        notice: details.messages().next(),
+                        ..Default::default()
+                    },
+                )
+                .await
+                .unwrap();
+            let frame = overlay.render().unwrap().unwrap();
+            assert!(frame.layout.stop.is_some());
+            assert!(frame.layout.bounds.width <= scene.bounds.width);
+            notices.push(frame.pill);
+        }
+        assert!(notices[0].data() != notices[1].data(), "{locale:?}");
+    }
 }
 
 #[tokio::test]

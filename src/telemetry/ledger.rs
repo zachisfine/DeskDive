@@ -1,7 +1,5 @@
-#[cfg(unix)]
-use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt, PermissionsExt};
 use std::{
-    fs::{self, File, OpenOptions},
+    fs,
     io::{self, BufRead, BufReader, Read, Seek, SeekFrom, Write},
     path::PathBuf,
     sync::Mutex,
@@ -16,21 +14,12 @@ use super::{
     history::{HistoryRecord, HistorySteps},
     usage::{UsageRecord, UsageSummary},
 };
+use crate::private_fs;
 
 const DAY_MS: u64 = 86_400_000;
 
-// Gregorian civil date from Unix days (Howard Hinnant's civil_from_days).
-// March starts the year, placing the leap day at the end of each cycle.
 fn date(day: u64) -> String {
-    let days = day + 719468;
-    let era = days / 146097;
-    let d = days % 146097;
-    let y = (d - d / 1460 + d / 36524 - d / 146096) / 365;
-    let ordinal = d - (365 * y + y / 4 - y / 100);
-    let m = (5 * ordinal + 2) / 153;
-    let dom = ordinal - (153 * m + 2) / 5 + 1;
-    let month = (m + 2) % 12 + 1;
-    let year = era * 400 + y + u64::from(month <= 2);
+    let (year, month, dom) = crate::utc::civil_date(day);
     format!("{year:04}-{month:02}-{dom:02}")
 }
 
@@ -96,20 +85,7 @@ impl JsonlLedger {
                 "Expected absolute telemetry directory",
             ));
         }
-        let mut builder = fs::DirBuilder::new();
-        #[cfg(unix)]
-        builder.mode(0o700);
-        builder.recursive(true).create(&base_dir)?;
-        #[cfg(unix)]
-        {
-            if !base_dir.symlink_metadata()?.is_dir() {
-                return Err(io::Error::new(
-                    io::ErrorKind::InvalidInput,
-                    "Expected telemetry directory",
-                ));
-            }
-            fs::set_permissions(&base_dir, fs::Permissions::from_mode(0o700))?;
-        }
+        private_fs::create_private_dir(&base_dir)?;
         Ok(Self {
             base_dir,
             access: Mutex::new(()),
@@ -135,18 +111,7 @@ impl JsonlLedger {
             .lock()
             .map_err(|_| io::Error::other("Ledger lock poisoned"))?;
         let path = self.base_dir.join(format!("{kind}-{day}.jsonl"));
-        if path.is_symlink() {
-            return Err(io::Error::new(
-                io::ErrorKind::InvalidInput,
-                "Invalid ledger file",
-            ));
-        }
-        let mut options = OpenOptions::new();
-        #[cfg(unix)]
-        options.mode(0o600);
-        let mut file = options.create(true).read(true).append(true).open(path)?;
-        #[cfg(unix)]
-        file.set_permissions(fs::Permissions::from_mode(0o600))?;
+        let mut file = private_fs::append_private_upgrading(&path)?;
         // Isolate a partial last line left by an interrupted writer without
         // truncating or rewriting any earlier bytes.
         if file.metadata()?.len() > 0 {
@@ -206,7 +171,7 @@ impl JsonlLedger {
         let mut rows = Vec::new();
         let mut skipped = 0usize;
         for (day, path) in paths {
-            for line in BufReader::new(File::open(path)?).split(b'\n') {
+            for line in BufReader::new(private_fs::open_private_upgrading(&path)?).split(b'\n') {
                 match serde_json::from_slice::<T>(&line?) {
                     Ok(row) if validate(&row, &day) => rows.push(row),
                     _ => skipped += 1,

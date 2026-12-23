@@ -529,44 +529,20 @@ pub(in crate::models) fn checked(
         check_fields(name, &args, chat)?;
         Ok((update, finish))
     };
-    validate().inspect_err(|failure| warn_rejected(name, &args, &failure.error))
+    validate().inspect_err(|failure| warn_rejected(name, &args, failure.code))
 }
 
-// Only declared field names and numbers in numeric fields are safe to show.
-// The schema also bounds recursion and output size regardless of the payload.
-fn sanitized(args: &Value, schema: &Value) -> Value {
-    match args {
-        Value::Object(fields) => {
-            let mut summary = serde_json::Map::new();
-            if let Some(properties) = schema["properties"].as_object() {
-                for (key, property) in properties {
-                    if let Some(value) = fields.get(key) {
-                        summary.insert(key.clone(), sanitized(value, property));
-                    }
-                }
-            }
-            if fields.len() > summary.len() {
-                summary.insert("extra_fields".into(), json!(fields.len() - summary.len()));
-            }
-            Value::Object(summary)
-        }
-        Value::Number(_) if matches!(schema["type"].as_str(), Some("number" | "integer")) => {
-            args.clone()
-        }
-        Value::Number(_) => json!("<number>"),
-        Value::String(_) => json!("<string>"),
-        Value::Array(items) => json!({"items":items.len()}),
-        Value::Bool(_) | Value::Null => args.clone(),
-    }
-}
-
-pub(in crate::models) fn warn_rejected(name: &str, args: &Value, error: &ModelError) {
-    let tool = schema(name).unwrap_or(&Value::Null);
+fn warn_rejected(name: &str, args: &Value, tool_code: &'static str) {
+    let category = if schema(name).is_some() {
+        "desktop"
+    } else {
+        "unknown"
+    };
     tracing::warn!(
-        tool = tool["name"].as_str().unwrap_or("<unknown>"),
-        reason = %error,
-        args = %sanitized(args, &tool["parameters"]),
-        "Rejected desktop tool call"
+        category,
+        tool_code,
+        field_count = args.as_object().map_or(0, |a| a.len()),
+        "tool_rejected"
     );
 }
 

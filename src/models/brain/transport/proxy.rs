@@ -8,6 +8,7 @@ use tokio::{
 };
 use tokio_tungstenite::tungstenite::handshake::{client::Response, machine::TryParse};
 use url::Url;
+use zeroize::Zeroizing;
 
 use super::{ModelError, connect_tcp};
 
@@ -84,15 +85,18 @@ async fn http_connect(socket: &mut TcpStream, origin: &Url, proxy: &Intercept) -
     let port = origin
         .port_or_known_default()
         .ok_or(io::ErrorKind::InvalidInput)?;
-    let mut request =
-        format!("CONNECT {host}:{port} HTTP/1.1\r\nHost: {host}:{port}\r\n").into_bytes();
+    let mut request = Zeroizing::new(
+        format!("CONNECT {host}:{port} HTTP/1.1\r\nHost: {host}:{port}\r\n").into_bytes(),
+    );
     if let Some(auth) = proxy.basic_auth() {
+        request.reserve(b"Proxy-Authorization: \r\n\r\n".len() + auth.as_bytes().len());
         request.extend_from_slice(b"Proxy-Authorization: ");
         request.extend_from_slice(auth.as_bytes());
         request.extend_from_slice(b"\r\n");
     }
     request.extend_from_slice(b"\r\n");
     socket.write_all(&request).await?;
+    drop(request);
 
     let mut reader = socket.take(8192);
     let mut head = Vec::with_capacity(512);
@@ -128,10 +132,12 @@ async fn socks5(socket: &mut TcpStream, origin: &Url, proxy: &Intercept) -> io::
         return Err(io::ErrorKind::PermissionDenied.into());
     }
     if let Some((user, pass)) = auth {
-        let mut login = vec![1];
+        let mut login = Zeroizing::new(Vec::with_capacity(3 + user.len() + pass.len()));
+        login.push(1);
         socks_field(&mut login, user)?;
         socks_field(&mut login, pass)?;
         socket.write_all(&login).await?;
+        drop(login);
         socket.read_exact(&mut ack).await?;
         if ack != [1, 0] {
             return Err(io::ErrorKind::PermissionDenied.into());
